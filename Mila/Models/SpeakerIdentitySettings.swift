@@ -20,6 +20,8 @@ import Combine
 /// Accepting it once is what makes "me" stick everywhere else: with voice
 /// recognition on, naming that speaker creates the user's voice profile, and
 /// from then on recognition names them automatically — in meetings too.
+/// Calendar suggestions can also use this name to match a confirmed
+/// speaker label against the current user's entry on the invite.
 ///
 /// Local only: the name is never sent to the LLM.
 @MainActor
@@ -36,6 +38,15 @@ final class SpeakerIdentitySettings: ObservableObject {
         }
     }
 
+    /// Offer a name for the remaining speaker from a matched calendar invite.
+    /// Off by default; only accepting the suggestion names the speaker.
+    @Published var suggestFromCalendar: Bool {
+        didSet {
+            guard suggestFromCalendar != oldValue else { return }
+            defaults.set(suggestFromCalendar, forKey: Keys.suggestFromCalendar)
+        }
+    }
+
     /// `myName` trimmed, or nil when it is blank — "not set", which turns the
     /// local-user suggestion off.
     var resolvedName: String? {
@@ -48,9 +59,11 @@ final class SpeakerIdentitySettings: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.myName = defaults.string(forKey: Keys.myName) ?? ""
+        self.suggestFromCalendar = defaults.bool(forKey: Keys.suggestFromCalendar)
     }
 
     enum Keys {
         static let myName = "speakers.myName"
+        static let suggestFromCalendar = "speakers.suggestFromCalendar"
     }
 }

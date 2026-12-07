@@ -8,7 +8,7 @@ private let suggesterLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
                                   category: "SpeakerNameSuggester")
 
 /// Proposes names for a finished recording's still-unnamed speakers
-/// (issue #348), from two sources:
+/// (issue #348), from three sources:
 ///
 /// 1. **"Me"** — `SpeakerIdentitySettings`' "Your name", for the single voice
 ///    in a recording captured from the user's own microphone
@@ -19,6 +19,8 @@ private let suggesterLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
 ///    be about THAT speaker: in their own turn, or in the turn right before
 ///    they answer, stating the name as a whole word. Anything else — and any
 ///    ambiguous or already-taken name — is dropped (`parseSuggestions`).
+/// 3. **The calendar invite** — an opt-in, local suggestion when exactly
+///    one invitee and one voice are left after matching the confirmed names.
 ///
 /// **Everything it produces is a suggestion.** It writes only
 /// `Recording.speakerNameSuggestions` (`RecordingStore.mergeSpeakerNameSuggestions`),
@@ -28,8 +30,9 @@ private let suggesterLog = Logger(subsystem: "io.island.whisper.IslandWhisper",
 /// into a voice profile and then spread to every future recording of that
 /// voice; a wrong suggestion costs one click.
 ///
-/// **When it runs.** Once per fresh completion, AFTER the recording's summary
-/// attempt has settled: the completion paths (`TranscriptionService`'s
+/// **When it runs.** Calendar suggestions can appear as soon as the speakers
+/// and matched event are settled. The other sources run AFTER the summary
+/// attempt: the completion paths (`TranscriptionService`'s
 /// `onTranscriptionCompleted` hook, `QuickActionsController.finalizeTail`)
 /// call `markPending`, and `RecordingSummarizer.onSummaryFinished` calls
 /// `suggestIfPending`. Sequencing it behind the summary keeps one recording
@@ -159,6 +162,23 @@ final class SpeakerNameSuggester {
     func suggestIfPending(_ recording: Recording) {
         guard pending.remove(recording.id) != nil else { return }
         suggest(recordingID: recording.id)
+    }
+
+    /// Offer the calendar candidate once the event and speakers have settled.
+    /// Re-transcription can fill missing attendee metadata on older records.
+    func suggestFromCalendar(recordingID id: UUID,
+                             coordinator: PostRecordingCoordinator,
+                             refreshMatch: Bool = false) async {
+        guard identity.suggestFromCalendar, coordinator.isCalendarMatchReady else { return }
+        await coordinator.calendarMatchSettled(for: id)
+        guard !Task.isCancelled, identity.suggestFromCalendar else { return }
+        if refreshMatch { await coordinator.refreshCalendarMatch(for: id) }
+        guard !Task.isCancelled, identity.suggestFromCalendar, coordinator.isCalendarMatchReady,
+              let recording = liveRecording(id),
+              let suggestion = CalendarSpeakerSuggestion.make(for: recording, myName: identity.resolvedName),
+              !recording.actionableSpeakerNameSuggestions.contains(where: { $0.speaker == suggestion.speaker })
+        else { return }
+        store.mergeSpeakerNameSuggestions([suggestion], recordingID: id)
     }
 
     /// Produce suggestions for `recordingID` now: the local-user one

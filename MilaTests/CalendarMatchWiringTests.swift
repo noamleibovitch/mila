@@ -147,6 +147,112 @@ final class CalendarMatchWiringTests: XCTestCase {
         XCTAssertFalse(coordinator.autoSuggestingIDs.contains(rec.id))
     }
 
+    // MARK: - Refresh on re-transcription
+
+    /// A row matched by a build that did not store the owner flag. Same
+    /// event as `scheduleEvent()` lays out.
+    private func addRecordingWithOldMatch(title: String = "Weekly sync") -> Recording {
+        var rec = addRecording()
+        rec.title = "Kept title"
+        rec.calendarEvent = CalendarEventMatch(
+            title: title, start: stoppedAt.addingTimeInterval(-30 * 60), end: stoppedAt,
+            calendarName: "Work",
+            attendees: [.init(name: "Dana", email: "dana@example.com"),
+                        .init(name: "Me", email: "me@example.com")])
+        store.update(rec)
+        return rec
+    }
+
+    func test_refresh_stores_the_owner_flag_for_the_same_event() async throws {
+        scheduleEvent()
+        let coordinator = makeCoordinator()
+        let rec = addRecordingWithOldMatch()
+
+        await coordinator.refreshCalendarMatch(for: rec.id)
+
+        let row = try XCTUnwrap(stored(rec))
+        XCTAssertEqual(row.calendarEvent?.attendees.map(\.name), ["Me", "Dana"])
+        XCTAssertEqual(row.calendarEvent?.attendees.first?.isCurrentUser, true)
+        XCTAssertEqual(row.title, "Kept title", "a refresh never retitles")
+        XCTAssertEqual(llmCalls, 0)
+    }
+
+    /// The window now matches another meeting (or the event was renamed):
+    /// the stored event stays the record of what this recording was.
+    func test_refresh_ignores_a_different_event() async throws {
+        scheduleEvent("Another meeting")
+        let coordinator = makeCoordinator()
+        let rec = addRecordingWithOldMatch()
+
+        await coordinator.refreshCalendarMatch(for: rec.id)
+
+        let row = try XCTUnwrap(stored(rec))
+        XCTAssertEqual(row.calendarEvent?.title, "Weekly sync")
+        XCTAssertNil(row.calendarEvent?.attendees.last?.isCurrentUser)
+    }
+
+    /// Only a stop-time match decides a recording had an event.
+    func test_refresh_leaves_a_row_without_an_event_alone() async throws {
+        scheduleEvent()
+        let coordinator = makeCoordinator()
+        let rec = addRecording()
+
+        await coordinator.refreshCalendarMatch(for: rec.id)
+
+        XCTAssertNil(stored(rec)?.calendarEvent)
+        XCTAssertEqual(provider.eventQueries.count, 0, "no calendar read for it")
+    }
+
+    func test_calendar_suggestion_waits_for_the_event_and_learns_only_on_acceptance() async throws {
+        scheduleEvent()
+        let coordinator = makeCoordinator()
+        let defaults = isolatedDefaults("speakerIdentity")
+        let identity = SpeakerIdentitySettings(defaults: defaults)
+        XCTAssertFalse(identity.suggestFromCalendar)
+        identity.suggestFromCalendar = true
+        identity.myName = "Local Speaker"
+        XCTAssertTrue(SpeakerIdentitySettings(defaults: defaults).suggestFromCalendar)
+        let suggester = SpeakerNameSuggester(store: store, llmSettings: llm,
+                                             liveAISettings: LiveAISettings(defaults: isolatedDefaults("liveAI")),
+                                             identity: identity)
+        var rec = addRecording()
+        rec.segments = [
+            TranscriptSegment(start: 0, end: 1, text: "Hello there.", speaker: "SPEAKER_00"),
+            TranscriptSegment(start: 1, end: 2, text: "Good morning.", speaker: "SPEAKER_01"),
+        ]
+        rec.speakerNames = ["SPEAKER_00": "Local Speaker"]
+        store.update(rec)
+        var learned: [String] = []
+        store.onSpeakerNamed = { _, _, name in learned.append(name) }
+
+        coordinator.recordingFinished(rec, showsRenameSheet: false)
+        await suggester.suggestFromCalendar(recordingID: rec.id, coordinator: coordinator)
+
+        let suggested = try XCTUnwrap(stored(rec)?.actionableSpeakerNameSuggestions.first)
+        XCTAssertEqual(suggested.speaker, "SPEAKER_01")
+        XCTAssertEqual(suggested.name, "Dana")
+        XCTAssertEqual(suggested.origin, .calendarInvite)
+        XCTAssertNil(stored(rec)?.speakerNames["SPEAKER_01"])
+        XCTAssertTrue(learned.isEmpty)
+
+        XCTAssertEqual(store.acceptSpeakerNameSuggestion(forSpeaker: "SPEAKER_01", recordingID: rec.id), "Dana")
+        XCTAssertEqual(stored(rec)?.speakerNames["SPEAKER_01"], "Dana")
+        XCTAssertEqual(learned, ["Dana"])
+        XCTAssertTrue(stored(rec)?.speakerNameSuggestions.isEmpty == true)
+    }
+
+    func test_calendar_suggestions_off_does_not_refresh_a_matched_event() async {
+        scheduleEvent()
+        let coordinator = makeCoordinator()
+        let rec = addRecordingWithOldMatch()
+        let suggester = SpeakerNameSuggester(store: store, llmSettings: llm,
+                                             liveAISettings: LiveAISettings(defaults: isolatedDefaults("liveAI")),
+                                             identity: SpeakerIdentitySettings(defaults: isolatedDefaults("speakerIdentity")))
+        await suggester.suggestFromCalendar(recordingID: rec.id, coordinator: coordinator, refreshMatch: true)
+        XCTAssertTrue(provider.eventQueries.isEmpty)
+        XCTAssertTrue(stored(rec)?.speakerNameSuggestions.isEmpty == true)
+    }
+
     func test_match_titles_the_recording_when_no_llm_is_configured() async throws {
         llm.tool = .none
         scheduleEvent()
