@@ -273,6 +273,8 @@ final class PostRecordingCoordinator: ObservableObject {
         }
     }
 
+    var isCalendarMatchReady: Bool { calendar?.isReady == true }
+
     func postCommandRowSettled(for id: UUID) async {
         await calendarMatchSettled(for: id)
         guard !Task.isCancelled else { return }
@@ -316,6 +318,36 @@ final class PostRecordingCoordinator: ObservableObject {
         }
         calendarTasks[id] = task
         return task
+    }
+
+    /// Re-read the calendar event of a recording that already has one, and
+    /// store the fresh copy when it is the same event. Called when a
+    /// recording is re-transcribed, so a row matched by an older build picks
+    /// up what that build did not store (the owner flag
+    /// the speaker suggester needs) and an edited guest list catches up.
+    ///
+    /// Conservative on purpose. A row with no event is left alone: a stop
+    /// time match is the only thing that decides a recording had one. A
+    /// re-match that lands on a different event (calendar, title, start or
+    /// end changed) is ignored, and so is
+    /// none at all, because the stored event is still the better record of
+    /// what the meeting was. The title is never touched.
+    func refreshCalendarMatch(for id: UUID) async {
+        guard let calendar, calendar.isReady,
+              let row = store.recordings.first(where: { $0.id == id }),
+              !row.isTrashed,
+              let stored = row.calendarEvent else { return }
+        guard let fresh = await calendar.match(for: row),
+              !Task.isCancelled, calendar.isReady,
+              fresh.calendarName == stored.calendarName, fresh.title == stored.title,
+              fresh.start == stored.start, fresh.end == stored.end,
+              fresh != stored,
+              var current = store.recordings.first(where: { $0.id == id }),
+              !current.isTrashed,
+              current.calendarEvent == stored else { return }
+        current.calendarEvent = fresh
+        store.update(current)
+        postRecordingLog.log("calendar match refreshed \(id.uuidString.prefix(8), privacy: .public) attendees=\(fresh.attendees.count, privacy: .public)")
     }
 
     /// Store `match` on the recording and, when `titleBaseline` is given and

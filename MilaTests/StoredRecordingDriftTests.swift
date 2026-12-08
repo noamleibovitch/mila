@@ -80,7 +80,8 @@ final class StoredRecordingDriftTests: XCTestCase {
             calendarEvent: CalendarEventMatch(
                 title: "Weekly sync", start: created.addingTimeInterval(-120), end: created,
                 calendarName: "Work",
-                attendees: [.init(name: "Daniel", email: "daniel@example.com"),
+                attendees: [.init(name: "Daniel", email: "daniel@example.com",
+                                  isCurrentUser: true),
                             .init(name: "John Doe")])
         )
     }
@@ -168,7 +169,8 @@ final class StoredRecordingDriftTests: XCTestCase {
         XCTAssertEqual(event.start, created.addingTimeInterval(-120))
         XCTAssertEqual(event.end, created)
         XCTAssertEqual(event.calendarName, "Work")
-        XCTAssertEqual(event.attendees, [.init(name: "Daniel", email: "daniel@example.com"),
+        XCTAssertEqual(event.attendees, [.init(name: "Daniel", email: "daniel@example.com",
+                                               isCurrentUser: true),
                                          .init(name: "John Doe")])
         // fullText is deliberately NOT encoded by the app (sidecar .txt owns it).
         XCTAssertNil(s.legacyFullText)
@@ -374,7 +376,7 @@ final class StoredRecordingDriftTests: XCTestCase {
         // are objects inside an object.
         let attendees = try XCTUnwrap(event["attendees"] as? [[String: Any]])
         let attendeeKeys = attendees.reduce(into: Set<String>()) { $0.formUnion($1.keys) }
-        XCTAssertEqual(attendeeKeys, ["name", "email"],
+        XCTAssertEqual(attendeeKeys, ["name", "email", "isCurrentUser"],
                        "CalendarEventMatch.Attendee's persisted shape changed — update the "
                        + "fixture and StoredRecording.CalendarEvent.Attendee")
     }

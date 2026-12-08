@@ -989,7 +989,7 @@ struct MilaApp: App {
         // those ids no longer denote the same voices. See `matchAfterPass`.
         let existingCallback = svc.onTranscriptionCompleted
         let voiceMatchWait: TimeInterval = 60
-        svc.onTranscriptionCompleted = { [offlineEmbedder, weak store, weak sidecarWriter] rec, wasRetranscription in
+        svc.onTranscriptionCompleted = { [offlineEmbedder, weak store, weak sidecarWriter, weak nameSuggester, weak coordinator] rec, wasRetranscription in
             // The batch transcript is final. Complete a deferred live sidecar
             // handoff now, while the matching snapshot may still be on disk.
             sidecarWriter?.attachHandoff(forRecording: rec.id)
@@ -998,6 +998,10 @@ struct MilaApp: App {
             // transcript. Other recordings can finish while this task waits.
             Task { @MainActor in
                 await offlineEmbedder.awaitMatch(for: rec.id, timeout: voiceMatchWait)
+                if let coordinator {
+                    await nameSuggester?.suggestFromCalendar(recordingID: rec.id, coordinator: coordinator,
+                                                             refreshMatch: wasRetranscription)
+                }
                 guard let settled = store?.recordings.first(where: { $0.id == rec.id }),
                       settled.status == .completed, !settled.isTrashed else { return }
                 existingCallback?(settled, wasRetranscription)
