@@ -23,7 +23,12 @@ final class DetailLayoutUITests: XCTestCase {
 
     private func launchApp() -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-test-clean-store", "--ui-test-seed-recording"]
+        app.launchArguments = [
+            "--ui-test-clean-store",
+            "--ui-test-seed-recording",
+            // A release announcement can intercept sidebar clicks in this fixture.
+            "-SUEnableAutomaticChecks", "NO"
+        ]
         app.launch()
         return app
     }
