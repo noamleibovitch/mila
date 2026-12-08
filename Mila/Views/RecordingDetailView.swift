@@ -1387,6 +1387,8 @@ private struct SpeakerNameSuggestionsBanner: View {
             return "Your name \u{2014} the only voice in a recording from your microphone."
         case .transcript:
             return "\u{201C}\(suggestion.evidence)\u{201D}"
+        case .calendarInvite:
+            return "The remaining invitee on the matched calendar event."
         }
     }
 }

@@ -2813,6 +2813,12 @@ private struct YourNameSection: View {
                 }
                 .frame(maxWidth: 280)
                 .accessibilityIdentifier("speakers.myName.field")
+            Toggle("Suggest speaker names from calendar invites", isOn: $identity.suggestFromCalendar)
+                .accessibilityIdentifier("speakers.suggestFromCalendar.toggle")
+            Text("When a recording matches a calendar event and one speaker and one invitee are unaccounted for, Mila offers the invitee’s name for you to accept or dismiss. Mila uses “Your name” to recognize you on the invite.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { draft = identity.myName }
         // Closing Settings with the field still focused must not lose the edit.

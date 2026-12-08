@@ -28,6 +28,8 @@ struct SpeakerNameSuggestion: Codable, Hashable, Identifiable {
         /// in a recording captured from the user's own microphone. See
         /// `SpeakerNameSuggester.localUserSuggestion`.
         case localUser
+        /// The remaining invitee on the recording's matched calendar event.
+        case calendarInvite
     }
 
     /// Raw diarizer id (`SPEAKER_00`) the name is proposed for.
@@ -35,7 +37,7 @@ struct SpeakerNameSuggestion: Codable, Hashable, Identifiable {
     /// The proposed display name.
     var name: String
     /// For `.transcript`: the transcript words that state the name. Empty
-    /// for `.localUser`, whose reason the UI states itself.
+    /// for `.localUser` and `.calendarInvite`, whose reasons the UI states.
     var evidence: String
     var origin: Origin
 
