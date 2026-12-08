@@ -735,7 +735,7 @@ struct MilaApp: App {
         store.isTranscriptEditBlocked = { [weak svc] id in
             svc?.isAwaitingSpeakerFinalization(id) ?? false
         }
-        svc.onTranscriptionCompleted = { [weak summarizer, weak llm, weak obsidianSettings, weak obsidian, weak sidecarWriter, weak nameSuggester, weak postCommandSettings, weak postCommand] rec, wasRetranscription in
+        svc.onTranscriptionCompleted = { [weak summarizer, weak llm, weak obsidianSettings, weak obsidian, weak nameSuggester, weak postCommandSettings, weak postCommand] rec, wasRetranscription in
             // Speaker-name suggestions for this pass's (re-keyed) speakers,
             // once the summary attempt below settles. With no summarizer
             // there is no settle signal to wait for, so run them now rather
@@ -745,13 +745,6 @@ struct MilaApp: App {
             } else {
                 nameSuggester?.suggest(recordingID: rec.id)
             }
-            // A recording whose live transcript wasn't final closed its live
-            // sidecar WITHOUT a handoff id, because at Stop the batch worker
-            // hadn't produced the transcript yet. It just did — so publish the
-            // handoff now, completing what `finish(…, transcriptIsFinal:
-            // false)` deferred. A no-op unless this is that exact recording
-            // and its snapshot is still the one on disk; see `attachHandoff`.
-            sidecarWriter?.attachHandoff(forRecording: rec.id)
             // Obsidian export is driven off the summarizer's completion hook.
             // Mark this fresh completion pending so the hook knows to write it
             // (backfilled recordings are never marked, hence never re-filed).
@@ -995,9 +988,20 @@ struct MilaApp: App {
         // hook re-keyed every `SPEAKER_NN`, so the embeddings held under
         // those ids no longer denote the same voices. See `matchAfterPass`.
         let existingCallback = svc.onTranscriptionCompleted
-        svc.onTranscriptionCompleted = { [offlineEmbedder] rec, wasRetranscription in
-            existingCallback?(rec, wasRetranscription)
+        let voiceMatchWait: TimeInterval = 60
+        svc.onTranscriptionCompleted = { [offlineEmbedder, weak store, weak sidecarWriter] rec, wasRetranscription in
+            // The batch transcript is final. Complete a deferred live sidecar
+            // handoff now, while the matching snapshot may still be on disk.
+            sidecarWriter?.attachHandoff(forRecording: rec.id)
             offlineEmbedder.matchAfterPass(recordingID: rec.id)
+            // Let recognition write any names before the summary reads the
+            // transcript. Other recordings can finish while this task waits.
+            Task { @MainActor in
+                await offlineEmbedder.awaitMatch(for: rec.id, timeout: voiceMatchWait)
+                guard let settled = store?.recordings.first(where: { $0.id == rec.id }),
+                      settled.status == .completed, !settled.isTrashed else { return }
+                existingCallback?(settled, wasRetranscription)
+            }
         }
 
         // Auto-drop accidental short+empty captures (issue #61). A recording
