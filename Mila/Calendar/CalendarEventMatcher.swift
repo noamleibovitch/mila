@@ -185,7 +185,8 @@ enum CalendarEventMatcher {
             // An invitee the calendar has no display name for is shown by
             // address; one with neither is nobody we can list.
             guard let name = trimmedName.isEmpty ? resolvedEmail : trimmedName else { continue }
-            let entry = CalendarEventMatch.Attendee(name: name, email: resolvedEmail)
+            let entry = CalendarEventMatch.Attendee(name: name, email: resolvedEmail,
+                                                    isCurrentUser: attendee.isCurrentUser ? true : nil)
             if attendee.isCurrentUser { owner.append(entry) } else { others.append(entry) }
         }
         return owner + others

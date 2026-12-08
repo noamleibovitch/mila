@@ -2,9 +2,9 @@ import Foundation
 
 /// The calendar event a recording overlapped, as `CalendarEventMatcher` found
 /// it when the recording finished. Stored on the row
-/// (`Recording.calendarEvent`) as a snapshot: it is not re-read from the
-/// calendar later, so an event that is moved, renamed or deleted afterwards
-/// leaves the recording describing the meeting as it was held.
+/// (`Recording.calendarEvent`) as a snapshot. Re-transcription can refresh
+/// the attendees of the same event for calendar speaker suggestions. A
+/// moved, renamed or deleted event leaves the stored snapshot in place.
 ///
 /// Deliberately a plain value with no EventKit type in it. recordings.json is
 /// a cross-process contract (MilaKit's `StoredRecording` mirrors this shape),
@@ -16,18 +16,26 @@ struct CalendarEventMatch: Codable, Hashable {
     struct Attendee: Codable, Hashable {
         var name: String
         var email: String?
+        /// `true` for the calendar's owner (EventKit's `isCurrentUser`), nil
+        /// for everyone else. Optional rather than `false` so a row for
+        /// anyone else, and every row written before this field existed,
+        /// keeps the same fields. The speaker suggester uses this flag to
+        /// match the invitee against “Your name” in Settings.
+        var isCurrentUser: Bool?
 
-        init(name: String, email: String? = nil) {
+        init(name: String, email: String? = nil, isCurrentUser: Bool? = nil) {
             self.name = name
             self.email = email
+            self.isCurrentUser = isCurrentUser
         }
 
-        private enum CodingKeys: String, CodingKey { case name, email }
+        private enum CodingKeys: String, CodingKey { case name, email, isCurrentUser }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
             email = try c.decodeIfPresent(String.self, forKey: .email)
+            isCurrentUser = try? c.decodeIfPresent(Bool.self, forKey: .isCurrentUser)
         }
     }
 

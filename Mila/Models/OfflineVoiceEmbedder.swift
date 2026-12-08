@@ -115,6 +115,9 @@ final class OfflineVoiceEmbedder {
     /// In-flight extractions, keyed by a token so each clears its own entry.
     /// Exists for `awaitPending()` — see there.
     private var pending: [UUID: Task<Void, Never>] = [:]
+    /// The `pending` token of the auto-match `matchAfterPass` started for
+    /// each recording, until that task ends. What `awaitMatch` waits on.
+    private var matchTokens: [UUID: UUID] = [:]
 
     /// What the pass whose completion is being announced right now took off
     /// the row, waiting for the `matchAfterPass` that follows it.
@@ -359,7 +362,7 @@ final class OfflineVoiceEmbedder {
               rec.speakerNames.isEmpty else { return }
         let spans = Self.longestSpans(in: rec)
         guard !spans.isEmpty else { return }
-        spawn { [self] in
+        matchTokens[recordingID] = spawn { [self] in
             let embeddings = await extract(spans: spans, for: recordingID)
             guard !embeddings.isEmpty else { return }
             await MainActor.run {
@@ -513,17 +516,43 @@ final class OfflineVoiceEmbedder {
 
     // MARK: - Test seam
 
-    private func spawn(_ body: @escaping @Sendable () async -> Void) {
+    @discardableResult
+    private func spawn(_ body: @escaping @Sendable () async -> Void) -> UUID {
         let token = UUID()
         pending[token] = Task.detached(priority: .utility) { [weak self] in
             await body()
-            await MainActor.run { self?.pending[token] = nil }
+            await MainActor.run {
+                guard let self else { return }
+                self.pending[token] = nil
+                self.matchTokens = self.matchTokens.filter { $0.value != token }
+            }
+        }
+        return token
+    }
+
+    /// Wait until the auto-match `matchAfterPass` started for `recordingID`
+    /// has written its names, or `timeout` seconds have passed. Returns at
+    /// once when no match is running for it.
+    ///
+    /// The summary waits on this (`MilaApp`'s completion hook) so it is
+    /// written with the names voice recognition is about to supply, instead
+    /// of `SPEAKER_NN`. The wait runs in a background task and blocks
+    /// nothing; the timeout bounds it if the embedding subprocess hangs, in
+    /// which case the summary goes ahead with whatever names are on the row.
+    ///
+    /// Polls instead of awaiting the task: a cancelled waiter must stop
+    /// waiting, and `await task.value` on a detached task cannot be
+    /// abandoned early.
+    func awaitMatch(for recordingID: UUID, timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while matchTokens[recordingID] != nil, Date() < deadline, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
-    /// Await every in-flight extraction. Test seam only — nothing in the app
-    /// waits on these, by design: they are background corrections, and the
-    /// UI stays responsive while Python runs.
+    /// Await every in-flight extraction. Test seam only. The app itself
+    /// waits on one recording's match at most, and only from a background
+    /// task (`awaitMatch`), so the UI stays responsive while Python runs.
     func awaitPending() async {
         while let task = pending.values.first {
             _ = await task.value

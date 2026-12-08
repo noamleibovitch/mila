@@ -168,18 +168,22 @@ public struct StoredRecording: Codable, Identifiable, Sendable {
         public struct Attendee: Codable, Equatable, Sendable {
             public var name: String
             public var email: String?
+            /// `true` for the calendar's owner, absent for everyone else.
+            public var isCurrentUser: Bool?
 
-            public init(name: String, email: String? = nil) {
+            public init(name: String, email: String? = nil, isCurrentUser: Bool? = nil) {
                 self.name = name
                 self.email = email
+                self.isCurrentUser = isCurrentUser
             }
 
-            private enum CodingKeys: String, CodingKey { case name, email }
+            private enum CodingKeys: String, CodingKey { case name, email, isCurrentUser }
 
             public init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
                 email = try c.decodeIfPresent(String.self, forKey: .email)
+                isCurrentUser = try? c.decodeIfPresent(Bool.self, forKey: .isCurrentUser)
             }
         }
 

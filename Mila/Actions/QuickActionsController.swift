@@ -2139,6 +2139,12 @@ final class QuickActionsController: ObservableObject {
                 // and the m4a transcode below, neither of which touches the
                 // transcript's speakers. (Issue #211.)
                 self.transcription.endSpeakerFinalization(id)
+                await self.speakerNameSuggester?.suggestFromCalendar(recordingID: id,
+                                                                    coordinator: self.postRecording)
+                guard !Task.isCancelled,
+                      let current = self.store.recordings.first(where: { $0.id == id }),
+                      current.status == .completed, !current.isTrashed else { return }
+                updated = current
                 // Mark this fresh completion pending for Obsidian export (if
                 // enabled) BEFORE kicking the summarizer, since a skip fires
                 // the completion hook synchronously.

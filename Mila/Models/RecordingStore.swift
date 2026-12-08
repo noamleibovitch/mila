@@ -81,6 +81,14 @@ final class RecordingStore: ObservableObject {
     /// Recently Deleted does NOT emit: that is reversible.
     let permanentlyDeleted = PassthroughSubject<[UUID], Never>()
 
+    /// Emits a recording's id after `setSpeakerName` changed one of its
+    /// speaker names (set, renamed or cleared). That is every rename the user
+    /// makes, an accepted suggestion, and voice recognition's auto-match.
+    /// A pass re-keying the ids does not go through it. The
+    /// summarizer listens, because its summary attributes things to speakers
+    /// by name and goes stale when one changes (`RecordingSummarizer`).
+    let speakerNamesEdited = PassthroughSubject<UUID, Never>()
+
     private let fileManager = FileManager.default
     /// `storeURL` and `foldersURL` move with `recordingsDirectory` on
     /// every `relocateRecordings` call. On the default path they live
@@ -828,6 +836,7 @@ final class RecordingStore: ObservableObject {
         if recordings[idx].status == .completed {
             TranscriptExporter.writeSRT(for: recordings[idx], in: recordingsDirectory)
         }
+        speakerNamesEdited.send(recordingID)
     }
 
     // MARK: - Speaker name suggestions (issue #348)

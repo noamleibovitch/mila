@@ -81,6 +81,34 @@ final class SpeakerNameSuggestionTests: XCTestCase {
 
     private let allUnnamed: Set<String> = ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"]
 
+    func test_calendar_suggestion_matches_the_owner_and_uses_the_remaining_invitee() {
+        var rec = meeting(names: ["SPEAKER_00": "Local User", "SPEAKER_01": "jose  garcia"])
+        rec.calendarEvent = CalendarEventMatch(title: "Sync", start: Date(), end: Date(), calendarName: "Work",
+                                               attendees: [
+                                                .init(name: "local@example.com", isCurrentUser: true),
+                                                .init(name: "José García"),
+                                                .init(name: "dana.levi@example.com"),
+                                               ])
+
+        let suggestion = CalendarSpeakerSuggestion.make(for: rec, myName: "Local User")
+        XCTAssertEqual(suggestion?.name, "Dana Levi")
+        XCTAssertEqual(suggestion?.speaker, "SPEAKER_02")
+
+        rec.speakerNames["SPEAKER_01"] = "An uninvited speaker"
+        XCTAssertNil(CalendarSpeakerSuggestion.make(for: rec, myName: "Local User"))
+    }
+
+    func test_calendar_suggestion_rejects_duplicate_invitee_matches_and_extra_invitees() {
+        var rec = meeting(names: ["SPEAKER_00": "Dana", "SPEAKER_01": "Bob"])
+        rec.calendarEvent = CalendarEventMatch(title: "Sync", start: Date(), end: Date(), calendarName: "Work",
+                                               attendees: [.init(name: "Dana"), .init(name: "Dana"), .init(name: "Bob")])
+        XCTAssertNil(CalendarSpeakerSuggestion.make(for: rec, myName: nil))
+
+        rec.calendarEvent?.attendees = [.init(name: "Dana"), .init(name: "Bob"),
+                                        .init(name: "Alex"), .init(name: "Carol")]
+        XCTAssertNil(CalendarSpeakerSuggestion.make(for: rec, myName: nil))
+    }
+
     private func parse(_ raw: String,
                        unnamed: Set<String>? = nil,
                        taken: [String] = []) -> [SpeakerNameSuggestion] {

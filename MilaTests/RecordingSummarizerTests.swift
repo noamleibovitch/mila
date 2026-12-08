@@ -50,6 +50,9 @@ final class RecordingSummarizerTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        // A rename debounce left scheduled must not outlive the test: its
+        // task holds the summarizer weakly, so dropping it here is enough.
+        summarizer = nil
         if let tempRoot { try? FileManager.default.removeItem(at: tempRoot) }
         llmDefaults?.removePersistentDomain(forName: llmSuite)
         liveDefaults?.removePersistentDomain(forName: liveSuite)
@@ -293,6 +296,107 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertTrue(sent[1].contains("Yossi:"), "the re-run must carry the new name")
         let final = try XCTUnwrap(store.recordings.first { $0.id == rec.id })
         XCTAssertEqual(final.summary, "SECOND", "the stale-name output must never be stored")
+    }
+
+    // MARK: - Refresh after a rename
+
+    /// Naming a speaker AFTER the summary was written leaves it saying
+    /// `SPEAKER_01`. The rename regenerates it, with the name in the call.
+    func test_naming_a_speaker_after_the_summary_regenerates_it() async throws {
+        llm.tool = .claude
+        var sent: [String] = []
+        useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(transcript)
+            return sent.count == 1 ? "FIRST" : "SECOND"
+        }
+        summarizer.nameRefreshDelay = 0
+
+        let rec = try addDiarizedRecording(names: ["SPEAKER_00": "Dana"])
+        summarizer.summarizeIfNeeded(rec)
+        await summarizer.awaitInFlight(rec.id)
+        XCTAssertEqual(sent.count, 1)
+
+        store.setSpeakerName("Yossi", forSpeaker: "SPEAKER_01", recordingID: rec.id)
+        await summarizer.awaitNameRefresh(rec.id)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertTrue(sent[1].contains("Yossi:"))
+        XCTAssertEqual(store.recordings.first { $0.id == rec.id }?.summary, "SECOND")
+    }
+
+    /// A rename mid-flight is already handled by the completion's re-run,
+    /// which is built with the new name. The refresh that fires afterwards
+    /// must see that and not pay for a third call.
+    func test_rename_mid_flight_costs_one_rerun_not_two() async throws {
+        llm.tool = .claude
+        let gate = TestGate()
+        var sent: [String] = []
+        useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(transcript)
+            if sent.count == 1 { await gate.wait() }
+            return "summary \(sent.count)"
+        }
+        summarizer.nameRefreshDelay = 0
+
+        let rec = try addDiarizedRecording(names: ["SPEAKER_00": "Dana"])
+        summarizer.summarizeIfNeeded(rec)
+        store.setSpeakerName("Yossi", forSpeaker: "SPEAKER_01", recordingID: rec.id)
+        await summarizer.awaitNameRefresh(rec.id)
+        gate.open()
+        await summarizer.awaitInFlight(rec.id)
+        await waitUntil { sent.count == 2 }
+        await summarizer.awaitInFlight(rec.id)
+        // A second rename event with nothing new: the stored summary already
+        // carries "Yossi", so this must not call either.
+        summarizer.refreshAfterNameChange(rec.id)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertEqual(sent.count, 2, "the in-flight re-run covers the rename")
+    }
+
+    /// Several renames in a row are one regenerate, not one each.
+    func test_a_burst_of_renames_regenerates_once() async throws {
+        llm.tool = .claude
+        var sent: [String] = []
+        useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
+            sent.append(transcript)
+            return "summary \(sent.count)"
+        }
+        summarizer.nameRefreshDelay = 0.2
+
+        let rec = try addDiarizedRecording(names: [:])
+        summarizer.summarizeIfNeeded(rec)
+        await summarizer.awaitInFlight(rec.id)
+
+        store.setSpeakerName("Dana", forSpeaker: "SPEAKER_00", recordingID: rec.id)
+        store.setSpeakerName("Yossi", forSpeaker: "SPEAKER_01", recordingID: rec.id)
+        await summarizer.awaitNameRefresh(rec.id)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent.last, "Dana: I will send the contract\nYossi: by Tuesday please")
+    }
+
+    /// With automatic summaries off, renaming a speaker costs no LLM call.
+    func test_rename_does_not_regenerate_when_auto_summary_is_off() async throws {
+        llm.tool = .claude
+        var calls = 0
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            calls += 1
+            return "summary"
+        }
+        summarizer.nameRefreshDelay = 0
+        llm.summaryEnabled = false
+
+        var rec = try addDiarizedRecording(names: ["SPEAKER_00": "Dana"])
+        rec.summary = "written earlier, SPEAKER_01 agreed"
+        store.update(rec)
+        store.setSpeakerName("Yossi", forSpeaker: "SPEAKER_01", recordingID: rec.id)
+        await summarizer.awaitNameRefresh(rec.id)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertEqual(calls, 0)
     }
 
     // MARK: - Prompt variables and context file
@@ -2224,6 +2328,13 @@ final class RecordingSummarizerTests: XCTestCase {
         llm.tool = .claude
         let gateA = TestGate(), gateB = TestGate(), gateC = TestGate()
         var started: [String] = []
+        // The first two admitted jobs run concurrently and can reach the
+        // runner in either order. Only subsequent slot handoffs are ordered.
+        // Sorting that pair retains its exact membership and total count;
+        // c and d must still appear in their original sequence.
+        func observedSlotOrder() -> [String] {
+            Array(started.prefix(2)).sorted() + Array(started.dropFirst(2))
+        }
         useStubRunner { _, _, transcript, _, _, _, _, _, _, _, _ in
             started.append(transcript)
             switch transcript {
@@ -2247,23 +2358,23 @@ final class RecordingSummarizerTests: XCTestCase {
         }
         summarizer.backfillIfNeeded()
         await waitUntil { started.count == 2 }
-        XCTAssertEqual(started, ["a", "b"])
+        XCTAssertEqual(observedSlotOrder(), ["a", "b"])
 
         store.permanentlyDelete(try XCTUnwrap(rows["a"]))
         gateB.open()
         await waitUntil { started.count == 3 }
-        XCTAssertEqual(started, ["a", "b", "c"],
+        XCTAssertEqual(observedSlotOrder(), ["a", "b", "c"],
                        "b's slot goes to c")
         // b has finished and c is running; a is still unwinding, so it
         // still counts and d must wait. b's `defer` ran the pump in the job
         // that started c, so a wrongly started d would already be in flight.
         XCTAssertFalse(summarizer.isSummarizing(try XCTUnwrap(rows["d"]).id),
                        "a cancelled run that has not unwound must still hold its slot")
-        XCTAssertEqual(started, ["a", "b", "c"])
+        XCTAssertEqual(observedSlotOrder(), ["a", "b", "c"])
 
         gateA.open()
         await waitUntil { started.count == 4 }
-        XCTAssertEqual(started, ["a", "b", "c", "d"],
+        XCTAssertEqual(observedSlotOrder(), ["a", "b", "c", "d"],
                        "the slot is handed on once the cancelled run unwinds")
         gateC.open()
         await summarizer.awaitInFlight(try XCTUnwrap(rows["c"]).id)

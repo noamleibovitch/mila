@@ -441,6 +441,33 @@ final class OfflineVoiceEmbedderTests: XCTestCase {
                      "a stranger stays unnamed rather than borrowing the only stored profile")
     }
 
+    /// The summary waits on `awaitMatch` so it is written with the names the
+    /// match supplies. When it returns, those names must be on the row.
+    func test_awaitMatch_returns_once_the_names_are_on_the_row() async throws {
+        let w = try makeWorld(threshold: 0.7)
+        w.profiles.updateProfile(name: "Alice", embedding: aliceStored, sampleCount: 10)
+        w.probe.returns(["SPEAKER_00": aliceSpeaking])
+
+        w.embedder.matchAfterPass(recordingID: w.recordingID)
+        XCTAssertNil(row(w).speakerNames["SPEAKER_00"], "precondition: the match runs async")
+        await w.embedder.awaitMatch(for: w.recordingID, timeout: 10)
+
+        XCTAssertEqual(row(w).speakerNames["SPEAKER_00"], "Alice")
+    }
+
+    /// No stored profile means no match is started, and the summary must not
+    /// be held up waiting for one.
+    func test_awaitMatch_returns_at_once_when_no_match_was_started() async throws {
+        let w = try makeWorld(threshold: 0.7)
+        w.embedder.matchAfterPass(recordingID: w.recordingID)
+
+        let started = Date()
+        await w.embedder.awaitMatch(for: w.recordingID, timeout: 10)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+        XCTAssertEqual(w.probe.callCount, 0)
+    }
+
     /// **Finding: auto-matching ignored the user's similarity slider**,
     /// taking `match`'s 0.55 default. Someone who tightened it because of
     /// false matches got the tighter threshold live and the loose one here —
