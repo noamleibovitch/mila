@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 import OSLog
 import MilaKit
 
@@ -209,13 +210,10 @@ final class RecordingSummarizer: ObservableObject {
     /// The pending debounce per recording, replaced by every rename.
     private var nameRefreshTasks: [UUID: Task<Void, Never>] = [:]
 
-    /// The labelled transcript (`promptTranscript`) each summary this
-    /// session stored was built from. Lets a name refresh tell a summary
-    /// that is genuinely stale from one written after the rename already,
-    /// e.g. the re-run `completion(of:)` starts for a rename mid-flight.
-    /// In memory only: after a relaunch the entry is missing, and a rename
-    /// then necessarily post-dates the summary, so it regenerates.
-    private var summarizedTranscripts: [UUID: String] = [:]
+    /// A fixed-size digest of the labelled transcript each summary used.
+    /// The transcript itself can be large and is only needed during the run.
+    /// A missing digest after relaunch allows the first rename to refresh.
+    private var summarizedTranscriptDigests: [UUID: SHA256.Digest] = [:]
 
     /// Subscribers held for the lifetime of the summarizer. We watch
     /// `LLMSettings.$tool` so a user who configures their CLI mid-session
@@ -525,7 +523,7 @@ final class RecordingSummarizer: ObservableObject {
     /// the bin cancels whatever is still running or queued.
     func cancel(recordingID: UUID) {
         nameRefreshTasks.removeValue(forKey: recordingID)?.cancel()
-        summarizedTranscripts[recordingID] = nil
+        summarizedTranscriptDigests[recordingID] = nil
         backfillQueue.removeAll { $0 == recordingID }
         if let run = inFlight.removeValue(forKey: recordingID) {
             run.task.cancel()
@@ -557,7 +555,7 @@ final class RecordingSummarizer: ObservableObject {
     /// because that run's completion compares the labelled transcript and
     /// re-runs by itself; for a row with no summary yet, which has nothing
     /// stale to replace; and when the stored summary was already built from
-    /// the names the row has now (`summarizedTranscripts`).
+    /// the names the row has now (`summarizedTranscriptDigests`).
     func refreshAfterNameChange(_ recordingID: UUID) {
         guard llmSettings.summaryEnabled, llmSettings.isConfigured,
               let live = liveRecording(recordingID),
@@ -565,7 +563,7 @@ final class RecordingSummarizer: ObservableObject {
               live.status == .completed,
               !(live.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !isSummarizing(recordingID),
-              summarizedTranscripts[recordingID] != Self.promptTranscript(for: live) else { return }
+              summarizedTranscriptDigests[recordingID] != Self.transcriptDigest(Self.promptTranscript(for: live)) else { return }
         summarizerLog.log("\(self.shortID(recordingID), privacy: .public): speaker names changed after the summary — regenerating")
         regenerate(live)
     }
@@ -807,7 +805,7 @@ final class RecordingSummarizer: ObservableObject {
                                                       keepingDictatedFrom: current.actionItems ?? [])
                 }
                 self.store.update(current)
-                self.summarizedTranscripts[id] = run.inputs.transcript
+                self.summarizedTranscriptDigests[id] = Self.transcriptDigest(run.inputs.transcript)
                 let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
                 summarizerLog.log("succeeded \(self.shortID(id), privacy: .public) origin=\(origin.rawValue, privacy: .public) length=\(summaryText.count, privacy: .public) items=\(current.actionItems?.count ?? 0, privacy: .public) elapsed=\(elapsedMs, privacy: .public)ms")
                 self.onSummaryFinished?(current)
@@ -925,6 +923,10 @@ final class RecordingSummarizer: ObservableObject {
         return labelled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? recording.fullText
             : labelled
+    }
+
+    private static func transcriptDigest(_ transcript: String) -> SHA256.Digest {
+        SHA256.hash(data: Data(transcript.utf8))
     }
 
     /// Decide what a completed call (`token`) does with its output. Called
