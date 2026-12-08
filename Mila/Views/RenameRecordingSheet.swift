@@ -268,10 +268,24 @@ struct RenameRecordingSheet: View {
         Binding(
             get: { title },
             set: { newValue in
+                // AppKit's field editor writes the unchanged text back through
+                // the binding (focus, commit). Counting that as an edit
+                // stopped the mirror before a calendar title landed, and Save
+                // then wrote the default over it.
+                guard newValue != title else { return }
                 title = newValue
                 userEditedTitle = true
             }
         )
+    }
+
+    /// The title Save hands the coordinator: the field only when the user
+    /// edited it (typed, or accepted a manual Suggest). Otherwise nil, so
+    /// a title the store got while the sheet was up (calendar match,
+    /// background auto-suggest) is never overwritten by the field's copy,
+    /// however far the mirror lagged behind it.
+    private var titleToSave: String? {
+        userEditedTitle ? title : nil
     }
 
     /// Whether the coordinator's background auto-suggest job is currently
@@ -489,7 +503,7 @@ struct RenameRecordingSheet: View {
 
     private func save() {
         applyFolder()
-        coordinator.dismiss(savingTitle: title)
+        coordinator.dismiss(savingTitle: titleToSave)
     }
 
     /// File the recording under the chosen folder (auto-creates it) before the
@@ -528,7 +542,7 @@ struct RenameRecordingSheet: View {
         let executableOverride = llm.executablePath.isEmpty ? nil : llm.executablePath
         let tool = llm.tool
         applyFolder()
-        coordinator.dismiss(savingTitle: title)
+        coordinator.dismiss(savingTitle: titleToSave)
         coordinator.sendToLLM(recordingID: recordingID,
                               tool: tool,
                               prompt: prompt,
