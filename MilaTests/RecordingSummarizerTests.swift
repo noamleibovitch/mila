@@ -399,6 +399,27 @@ final class RecordingSummarizerTests: XCTestCase {
         XCTAssertEqual(calls, 0)
     }
 
+    func test_resetting_library_discards_a_scheduled_name_refresh() async throws {
+        llm.tool = .claude
+        var calls = 0
+        useStubRunner { _, _, _, _, _, _, _, _, _, _, _ in
+            calls += 1
+            return "summary"
+        }
+        summarizer.nameRefreshDelay = 0
+        var rec = try addDiarizedRecording(names: ["SPEAKER_00": "Dana"])
+        rec.summary = "Written before the rename"
+        store.update(rec)
+        store.setSpeakerName("Yossi", forSpeaker: "SPEAKER_01", recordingID: rec.id)
+
+        summarizer.resetLibraryContext()
+        await summarizer.awaitNameRefresh(rec.id)
+        await summarizer.awaitInFlight(rec.id)
+
+        XCTAssertEqual(calls, 0)
+        XCTAssertEqual(store.recordings.first { $0.id == rec.id }?.summary, rec.summary)
+    }
+
     // MARK: - Prompt variables and context file
 
     /// The user's prompt gets this recording's facts before it is sent.

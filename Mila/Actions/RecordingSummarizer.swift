@@ -233,6 +233,9 @@ final class RecordingSummarizer: ObservableObject {
 
     func resetLibraryContext() {
         guard libraryWorkState.isIdle else { return }
+        for task in nameRefreshTasks.values { task.cancel() }
+        nameRefreshTasks.removeAll()
+        summarizedTranscriptDigests.removeAll()
         backfillQueue.removeAll()
         inFlightIDs.removeAll()
     }
