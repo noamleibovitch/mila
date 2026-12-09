@@ -36,6 +36,7 @@ private struct RecordingContextMenu: ViewModifier {
     @EnvironmentObject private var voiceRecognition: VoiceRecognitionSettings
     @EnvironmentObject private var postCommand: PostRecordingCommandSettings
     @EnvironmentObject private var postCommandRunner: PostRecordingCommandRunner
+    @EnvironmentObject private var multi: RecordingMultiSelection
 
     @State private var renameRequest: String?
     /// Library epoch captured when each delayed surface was presented. The
@@ -57,6 +58,9 @@ private struct RecordingContextMenu: ViewModifier {
     /// rationale as the rename sheet's Discard confirm).
     @State private var confirmingPermanentDelete = false
     @State private var deleteContext: RecordingLibraryActivity.Context?
+    /// The rows "New Folder…" files into: this one, or the whole bulk
+    /// selection when the menu was opened on a checked row.
+    @State private var newFolderTargets: Set<UUID> = []
 
     func body(content: Content) -> some View {
         content
@@ -86,8 +90,12 @@ private struct RecordingContextMenu: ViewModifier {
                     confirmLabel: "Create",
                     name: $newFolderDraft,
                     onConfirm: {
-                        if let newFolderContext, store.admitLibraryInput(newFolderContext) {
-                            if let created = store.createFolder(newFolderDraft) {
+                        if let newFolderContext, store.admitLibraryInput(newFolderContext),
+                           let created = store.createFolder(newFolderDraft) {
+                            if newFolderTargets.count > 1 {
+                                store.assign(ids: newFolderTargets, toFolder: created)
+                                multi.clear()
+                            } else {
                                 store.assign(recording, toFolder: created)
                             }
                         }
@@ -125,11 +133,60 @@ private struct RecordingContextMenu: ViewModifier {
             }
     }
 
+    /// Right-clicking one of several checked rows acts on all of them, as in
+    /// Finder. Right-clicking an unchecked row keeps the single-row menu.
+    private var bulkIDs: Set<UUID>? {
+        guard multi.libraryContext == store.libraryActivity.context,
+              multi.count > 1, multi.contains(recording.id) else { return nil }
+        return multi.ids
+    }
+
     @ViewBuilder
     private var menuItems: some View {
         // Captured when this menu is built, so a retained menu closure cannot
         // act on a same-UUID row after the library epoch moved.
         let context = store.libraryActivity.context
+        if let ids = bulkIDs {
+            bulkMenuItems(ids, context: context)
+        } else {
+            singleMenuItems(context: context)
+        }
+    }
+
+    @ViewBuilder
+    private func bulkMenuItems(_ ids: Set<UUID>, context: RecordingLibraryActivity.Context) -> some View {
+        if recording.isTrashed {
+            Button("Restore \(ids.count) Recordings") {
+                guard store.admitLibraryInput(context) else { return }
+                store.restore(ids: ids)
+                multi.clear()
+            }
+            Divider()
+            Button("Delete \(ids.count) Recordings Permanently…", role: .destructive) {
+                guard store.admitLibraryInput(context) else { return }
+                multi.requestPermanentDelete(ids, in: context)
+            }
+        } else {
+            Menu("Move \(ids.count) Recordings to Folder") {
+                BulkFolderMenuItems(ids: ids, context: context) {
+                    newFolderContext = context
+                    newFolderTargets = ids
+                    newFolderDraft = ""
+                    promptForNewFolder = true
+                }
+            }
+            Divider()
+            Button("Move \(ids.count) Recordings to Trash", role: .destructive) {
+                guard store.admitLibraryInput(context) else { return }
+                store.softDelete(ids: ids)
+                multi.clear()
+            }
+            .keyboardShortcut(.delete, modifiers: .command)
+        }
+    }
+
+    @ViewBuilder
+    private func singleMenuItems(context: RecordingLibraryActivity.Context) -> some View {
         if recording.isTrashed {
             Button("Restore") {
                 guard store.admitLibraryInput(context) else { return }
@@ -162,6 +219,7 @@ private struct RecordingContextMenu: ViewModifier {
                 Divider()
                 Button("New Folder…") {
                     newFolderContext = context
+                    newFolderTargets = [recording.id]
                     newFolderDraft = ""
                     promptForNewFolder = true
                 }

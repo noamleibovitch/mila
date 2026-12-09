@@ -284,6 +284,8 @@ final class CalendarEventMatcherTests: XCTestCase {
             person("Noa", "noa@example.com"),
         ])
         XCTAssertEqual(kept.map(\.name), ["Me", "Dana", "Uri", "Noa"])
+        XCTAssertEqual(kept.map(\.isCurrentUser), [true, nil, nil, nil],
+                       "only the owner carries the flag; everyone else encodes as before")
     }
 
     func test_owner_absent_from_the_list_changes_nothing() {

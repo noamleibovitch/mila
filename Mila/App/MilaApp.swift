@@ -879,7 +879,7 @@ struct MilaApp: App {
         store.isTranscriptEditBlocked = { [weak svc] id in
             svc?.isAwaitingSpeakerFinalization(id) ?? false
         }
-        svc.onTranscriptionCompleted = { [weak summarizer, weak llm, weak obsidianSettings, weak obsidian, weak sidecarWriter, weak nameSuggester, weak postCommandSettings, weak postCommand] rec, wasRetranscription in
+        svc.onTranscriptionCompleted = { [weak summarizer, weak llm, weak obsidianSettings, weak obsidian, weak nameSuggester, weak postCommandSettings, weak postCommand] rec, wasRetranscription in
             // Speaker-name suggestions for this pass's (re-keyed) speakers,
             // once the summary attempt below settles. With no summarizer
             // there is no settle signal to wait for, so run them now rather
@@ -889,13 +889,6 @@ struct MilaApp: App {
             } else {
                 nameSuggester?.suggest(recordingID: rec.id)
             }
-            // A recording whose live transcript wasn't final closed its live
-            // sidecar WITHOUT a handoff id, because at Stop the batch worker
-            // hadn't produced the transcript yet. It just did — so publish the
-            // handoff now, completing what `finish(…, transcriptIsFinal:
-            // false)` deferred. A no-op unless this is that exact recording
-            // and its snapshot is still the one on disk; see `attachHandoff`.
-            sidecarWriter?.attachHandoff(forRecording: rec.id)
             // Obsidian export is driven off the summarizer's completion hook.
             // Mark this fresh completion pending so the hook knows to write it
             // (backfilled recordings are never marked, hence never re-filed).
@@ -1139,9 +1132,28 @@ struct MilaApp: App {
         // hook re-keyed every `SPEAKER_NN`, so the embeddings held under
         // those ids no longer denote the same voices. See `matchAfterPass`.
         let existingCallback = svc.onTranscriptionCompleted
-        svc.onTranscriptionCompleted = { [offlineEmbedder] rec, wasRetranscription in
-            existingCallback?(rec, wasRetranscription)
+        let voiceMatchWait: TimeInterval = 60
+        svc.onTranscriptionCompleted = { [offlineEmbedder, weak store, weak sidecarWriter, weak nameSuggester, weak coordinator] rec, wasRetranscription in
+            guard let store, let ticket = store.beginLibraryWork() else { return }
+            // The batch transcript is final. Complete a deferred live sidecar
+            // handoff now, while the matching snapshot may still be on disk.
+            sidecarWriter?.attachHandoff(forRecording: rec.id)
             offlineEmbedder.matchAfterPass(recordingID: rec.id)
+            // Let recognition write any names before the summary reads the
+            // transcript. Other recordings can finish while this task waits.
+            Task { @MainActor in
+                defer { store.finishLibraryWork(ticket) }
+                await offlineEmbedder.awaitMatch(for: rec.id, timeout: voiceMatchWait)
+                guard store.admitLibraryInput(ticket.context) else { return }
+                if let coordinator {
+                    await nameSuggester?.suggestFromCalendar(recordingID: rec.id, coordinator: coordinator,
+                                                             refreshMatch: wasRetranscription)
+                }
+                guard store.admitLibraryInput(ticket.context),
+                      let settled = store.recordings.first(where: { $0.id == rec.id }),
+                      settled.status == .completed, !settled.isTrashed else { return }
+                existingCallback?(settled, wasRetranscription)
+            }
         }
 
         // Auto-drop accidental short+empty captures (issue #61). A recording
@@ -1553,7 +1565,12 @@ struct MilaApp: App {
                 .task { await enqueueRecoveredRecordings() }
                 .task { startMeetingDetectionIfNeeded() }
                 .task { await simulateMeetingEndedIfRequested() }
-                .task { await wireLiveAIPipeline() }
+                .task {
+                    #if DEBUG
+                    seedUITestTranscriptIfRequested()
+                    #endif
+                    await wireLiveAIPipeline()
+                }
                 .task { await injectFixtureWavIfRequested() }
                 .task { await runFinalizeRegressionIfRequested() }
                 .task { recordingSummarizer.backfillIfNeeded() }
@@ -1760,6 +1777,27 @@ struct MilaApp: App {
         Self.didCheckBundleRename = true
         BundleRelocator.relocateIfNeeded()
     }
+
+    #if DEBUG
+    /// Keep the initial window launch on the ordinary seeded-recording path.
+    /// Add the trim fixture once the main content has mounted.
+    private func seedUITestTranscriptIfRequested() {
+        let arguments = CommandLine.arguments
+        guard arguments.contains("--ui-test-clean-store"),
+              arguments.contains("--ui-test-seed-recording"),
+              ProcessInfo.processInfo.environment["MILA_UI_TEST_SEED_TRANSCRIPT_LINES"] == "1",
+              store.recordings.count == 1,
+              var seed = store.recordings.first,
+              seed.audioFileName == "seed.wav",
+              seed.segments.isEmpty else { return }
+        seed.segments = [
+            TranscriptSegment(start: 0, end: 0.5, text: "First seeded transcript line."),
+            TranscriptSegment(start: 0.5, end: 1, text: "Second seeded transcript line.")
+        ]
+        seed.fullText = seed.segments.map(\.text).joined(separator: " ")
+        store.update(seed)
+    }
+    #endif
 
     private func wireDelegate() {
         appDelegate.transcription = transcription

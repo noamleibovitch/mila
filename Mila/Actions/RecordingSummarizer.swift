@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 import OSLog
 import MilaKit
 
@@ -201,6 +202,19 @@ final class RecordingSummarizer: ObservableObject {
     /// `claude -p` subprocesses on the user's machine.
     var maxConcurrent: Int = 2
 
+    /// How long after the last speaker rename a stale summary is regenerated
+    /// (`scheduleNameRefresh`). Naming three speakers in a row costs one
+    /// call, not three. Tests set it to 0.
+    var nameRefreshDelay: TimeInterval = 3
+
+    /// The pending debounce per recording, replaced by every rename.
+    private var nameRefreshTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// A fixed-size digest of the labelled transcript each summary used.
+    /// The transcript itself can be large and is only needed during the run.
+    /// A missing digest after relaunch allows the first rename to refresh.
+    private var summarizedTranscriptDigests: [UUID: SHA256.Digest] = [:]
+
     /// Subscribers held for the lifetime of the summarizer. We watch
     /// `LLMSettings.$tool` so a user who configures their CLI mid-session
     /// gets an automatic backfill sweep the moment the toggle flips.
@@ -301,6 +315,14 @@ final class RecordingSummarizer: ObservableObject {
                 guard let self else { return }
                 for id in ids { self.cancel(recordingID: id) }
             }
+            .store(in: &cancellables)
+
+        // The summary names people from `promptTranscript`, so a speaker
+        // named after it was written leaves it saying `SPEAKER_01`. A rename
+        // while the call is out is already caught by `completion(of:)`; this
+        // covers the rename that comes after.
+        store.speakerNamesEdited
+            .sink { [weak self] id in self?.scheduleNameRefresh(for: id) }
             .store(in: &cancellables)
     }
 
@@ -517,6 +539,8 @@ final class RecordingSummarizer: ObservableObject {
     /// happen costs only the call the recording was already owed. Emptying
     /// the bin cancels whatever is still running or queued.
     func cancel(recordingID: UUID) {
+        nameRefreshTasks.removeValue(forKey: recordingID)?.cancel()
+        summarizedTranscriptDigests[recordingID] = nil
         backfillQueue.removeAll { $0 == recordingID }
         if let run = inFlight.removeValue(forKey: recordingID) {
             run.task.cancel()
@@ -525,6 +549,45 @@ final class RecordingSummarizer: ObservableObject {
             // `cancelledRuns`); the task's `defer` gives it back.
             cancelledRuns[run.token] = (recordingID, run.task)
         }
+    }
+
+    /// A speaker name on `recordingID` changed. Regenerate its summary once
+    /// renames stop for `nameRefreshDelay` seconds (`refreshAfterNameChange`).
+    func scheduleNameRefresh(for recordingID: UUID) {
+        nameRefreshTasks[recordingID]?.cancel()
+        let delay = nameRefreshDelay
+        nameRefreshTasks[recordingID] = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.nameRefreshTasks[recordingID] = nil
+            self.refreshAfterNameChange(recordingID)
+        }
+    }
+
+    /// Regenerate a finished summary whose speaker names moved on. Only under
+    /// the auto-summary gate: someone who turned automatic summaries off
+    /// gets no LLM call from renaming a speaker. Skipped while a run is out,
+    /// because that run's completion compares the labelled transcript and
+    /// re-runs by itself; for a row with no summary yet, which has nothing
+    /// stale to replace; and when the stored summary was already built from
+    /// the names the row has now (`summarizedTranscriptDigests`).
+    func refreshAfterNameChange(_ recordingID: UUID) {
+        guard llmSettings.summaryEnabled, llmSettings.isConfigured,
+              let live = liveRecording(recordingID),
+              !live.isTrashed,
+              live.status == .completed,
+              !(live.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !isSummarizing(recordingID),
+              summarizedTranscriptDigests[recordingID] != Self.transcriptDigest(Self.promptTranscript(for: live)) else { return }
+        summarizerLog.log("\(self.shortID(recordingID), privacy: .public): speaker names changed after the summary — regenerating")
+        regenerate(live)
+    }
+
+    /// Test seam: wait for a scheduled name refresh to fire.
+    func awaitNameRefresh(_ recordingID: UUID) async {
+        await nameRefreshTasks[recordingID]?.value
     }
 
     // MARK: - Internals
@@ -761,6 +824,7 @@ final class RecordingSummarizer: ObservableObject {
                                                       keepingDictatedFrom: current.actionItems ?? [])
                 }
                 self.store.update(current)
+                self.summarizedTranscriptDigests[id] = Self.transcriptDigest(run.inputs.transcript)
                 let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
                 summarizerLog.log("succeeded \(self.shortID(id), privacy: .public) origin=\(origin.rawValue, privacy: .public) length=\(summaryText.count, privacy: .public) items=\(current.actionItems?.count ?? 0, privacy: .public) elapsed=\(elapsedMs, privacy: .public)ms")
                 self.onSummaryFinished?(current)
@@ -878,6 +942,10 @@ final class RecordingSummarizer: ObservableObject {
         return labelled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? recording.fullText
             : labelled
+    }
+
+    private static func transcriptDigest(_ transcript: String) -> SHA256.Digest {
+        SHA256.hash(data: Data(transcript.utf8))
     }
 
     /// Decide what a completed call (`token`) does with its output. Called
