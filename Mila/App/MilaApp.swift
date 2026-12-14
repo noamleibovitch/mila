@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 import Combine
 import OSLog
 import Sparkle
@@ -345,6 +346,9 @@ struct MilaApp: App {
     @StateObject private var meetingDetectionSettings: MeetingDetectionSettings
     @StateObject private var meetingDetector: MeetingDetector
     @StateObject private var meetingPrompt: MeetingPromptCoordinator
+    /// Raises the floating "your microphone is off" panel (#451). Publishes
+    /// nothing; a `@StateObject` only to live as long as the app.
+    @StateObject private var silentMicrophonePanel: SilentMicrophonePanelCoordinator
     @StateObject private var liveAISettings: LiveAISettings
     @StateObject private var liveTranscriber: LiveTranscriber
     @StateObject private var liveSpeakerDiarizer: LiveSpeakerDiarizer
@@ -1071,6 +1075,7 @@ struct MilaApp: App {
             actions: meetingActions,
             pollsDetector: pollsMeetings
         )
+        let silentMicPanel = SilentMicrophonePanelCoordinator(session: session, actions: actions)
         // Applies `.milaconfig` files. Given the settings objects it's allowed
         // to mutate; the open event is routed in from `MilaAppDelegate`.
         let configImporter = MilaConfigImporter(
@@ -1115,6 +1120,7 @@ struct MilaApp: App {
         _meetingDetectionSettings = StateObject(wrappedValue: meetingSettings)
         _meetingDetector = StateObject(wrappedValue: detector)
         _meetingPrompt = StateObject(wrappedValue: promptCoordinator)
+        _silentMicrophonePanel = StateObject(wrappedValue: silentMicPanel)
         _liveAISettings = StateObject(wrappedValue: liveAI)
         _liveTranscriber = StateObject(wrappedValue: liveTrans)
         _liveSpeakerDiarizer = StateObject(wrappedValue: liveDiar)
@@ -1149,6 +1155,21 @@ struct MilaApp: App {
                                                       liveTranscriber: dictationTrans)
         dictationController.storageSettings = storage
         _dictation = StateObject(wrappedValue: dictationController)
+
+        // Hand the delegate what its quit, sleep and screen-lock paths stop
+        // NOW, not when the main window first appears (`wireDelegate()`, which
+        // sets the same objects again). The dictation hotkeys are registered
+        // above, so a dictation can start before any window exists, and a
+        // quit then skipped `beginShutdown()` and the dictation cancel, and
+        // left the Whisper context for `exit()` to tear down (#437). The
+        // delegate holds these weakly; the `@StateObject`s above own them.
+        // The importers stay with `wireDelegate()`, which drains the opens
+        // buffered until the window is up.
+        appDelegate.transcription = svc
+        appDelegate.session = session
+        appDelegate.dictation = dictationController
+        appDelegate.modelManager = mgr
+        appDelegate.actions = actions
 
         // Seed the local-model retention BEFORE any `.task` can call
         // `prewarm`. Live transcription needs the weights warm; a batch-only
@@ -1193,6 +1214,7 @@ struct MilaApp: App {
                 .of("meetingDetectionSettings", meetingSettings),
                 .of("meetingDetector", detector),
                 .of("meetingPrompt", promptCoordinator),
+                .of("silentMicrophonePanel", silentMicPanel),
                 .of("liveAISettings", liveAI),
                 .of("liveTranscriber", liveTrans),
                 .of("liveSpeakerDiarizer", liveDiar),
@@ -1253,7 +1275,11 @@ struct MilaApp: App {
                 .task { prewarmDefaultModel() }
                 // Observe the combined decision once: six separate modifiers
                 // push this large window expression past Swift's type-check limit.
-                .onChange(of: needsWarmLocalModel) { _, _ in
+                // `initial: true` re-syncs whenever this window (re)appears:
+                // the app keeps running with the window closed, and a value
+                // that changed meanwhile (live transcription toggled in
+                // Settings) would otherwise never fire `onChange` again.
+                .onChange(of: needsWarmLocalModel, initial: true) { _, _ in
                     syncLocalModelRetention()
                 }
                 .task { await diarizationSettings.runHealthCheck() }
@@ -1264,6 +1290,7 @@ struct MilaApp: App {
                 .task { await enqueueRecoveredRecordings() }
                 .task { startMeetingDetectionIfNeeded() }
                 .task { await simulateMeetingEndedIfRequested() }
+                .task { await simulateSilentMicrophoneIfRequested() }
                 .task {
                     #if DEBUG
                     seedUITestTranscriptIfRequested()
@@ -1434,6 +1461,14 @@ struct MilaApp: App {
                 .environmentObject(obsidianExporter)
                 .environmentObject(postRecordingCommandSettings)
                 .environmentObject(postRecordingCommandRunner)
+                // The live-transcription toggle lives here, and this window
+                // can be open while the main window is closed (whose own
+                // `onChange` then isn't running). Syncing from both scenes is
+                // idempotent: `syncLocalModelRetention` only prewarms on a
+                // false → true change of `retainsLocalModel`.
+                .onChange(of: needsWarmLocalModel, initial: true) { _, _ in
+                    syncLocalModelRetention()
+                }
         }
         // Settings used to be pinned to 700×560 by a rigid `.frame` inside
         // `SettingsView`; since #177 it is a resizable sidebar window whose
@@ -1508,6 +1543,7 @@ struct MilaApp: App {
         appDelegate.shareImporter = shareImporter
         appDelegate.configureMenuBar(actions: actions,
                                      transcription: transcription,
+                                     liveAISettings: liveAISettings,
                                      session: session,
                                      postRecording: postRecording,
                                      shareImporter: shareImporter,
@@ -1515,7 +1551,9 @@ struct MilaApp: App {
                                      store: store,
                                      updater: updater)
         appDelegate.flushBufferedOpens()
+        // Normally already done at launch; a no-op then.
         appDelegate.startScreenLockObserversIfNeeded()
+        appDelegate.startWindowChromeObserversIfNeeded()
     }
 
     /// Start the meeting-detection background poll + bind it to the
@@ -1555,6 +1593,30 @@ struct MilaApp: App {
             os.Logger(subsystem: "io.island.whisper.IslandWhisper", category: "MilaApp")
                 .log("simulate-meeting-ended: firing meetingEnded for \(zoom.displayName, privacy: .public)")
             meetingDetector.meetingEnded.send(zoom)
+        }
+    }
+
+    /// CI/UI-test seam for the dead-microphone warning (#451). With
+    /// `--ui-test-simulate-silent-microphone` present we start a fake
+    /// recording and push 6 s of exact zeros through the session's REAL mic
+    /// path (`consumeMic`), with the lid reported closed — so the detector,
+    /// the diagnosis, the floating panel, the banner and the chip all run as
+    /// in production. The only things faked are the microphone and the lid,
+    /// neither of which a CI runner has.
+    @MainActor
+    private func simulateSilentMicrophoneIfRequested() async {
+        guard CommandLine.arguments.contains("--ui-test-simulate-silent-microphone") else { return }
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mila-fake-recording-\(UUID().uuidString).wav")
+        session.lidClosedProvider = { true }
+        await actions.startFakeRecordingForTesting(outputURL: outputURL)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+              let zeros = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000) else { return }
+        zeros.frameLength = 8_000
+        zeros.floatChannelData?[0].update(repeating: 0, count: 8_000)
+        for _ in 0..<12 {
+            await session.consumeMic(zeros)
         }
     }
 
@@ -2533,7 +2595,7 @@ struct MilaApp: App {
                 // the row goes back to describing it; anything else becomes
                 // `.failed`. Consumes `retranscriptionPriorState` either way
                 // (`Recording.settleFailedPass`).
-                fixed.settleFailedPass()
+                fixed.settleFailedPass(reason: Recording.missingAudioFailureReason)
                 statusChanged.append(fixed)
                 appLog.log("""
                     reset stale \(recording.status.rawValue, privacy: .public) \
@@ -2571,8 +2633,10 @@ struct MilaApp: App {
         }
     }
 
-    /// Kick the engine's `loadIfNeeded` on the user's default model
-    /// once at launch. The first time whisper.cpp loads a model with
+    /// Kick the engine's `loadIfNeeded` on the user's default model: at
+    /// launch, and from `syncLocalModelRetention` whenever retention turns
+    /// back on (live transcription switched on, or a recording that runs
+    /// live starting while it was off). The first time whisper.cpp loads a model with
     /// a sibling `-encoder.mlmodelc` on a given device, CoreML
     /// compiles the mlmodelc for that hardware — ~13s peg on M-series
     /// the very first time, then fully cached. Doing this at launch
@@ -2580,7 +2644,7 @@ struct MilaApp: App {
     /// preparation banner shows BEFORE the user reaches for the
     /// button, and any too-eager Record press during the window finds
     /// the model already loaded.
-    private func prewarmDefaultModel() {
+    private func prewarmDefaultModel(forLiveRecording: Bool = false) {
         // Skip prewarm under any XCTest hosting (UI or unit tests). No test
         // relies on a launch-time warm — the transcription E2E tests pass
         // `--ui-test-tiny-model-path=` and load on demand — so warming the
@@ -2597,7 +2661,10 @@ struct MilaApp: App {
         guard !remoteTranscriptionSettings.isActive else { return }
         // Batch-only mode (live transcription OFF) must not preload the
         // model at launch. The first real transcription after Stop loads it.
-        guard liveAISettings.runsLivePipeline else { return }
+        // The exception is a recording that already snapshotted the live
+        // pipeline: it runs live whatever the setting says now, so it needs
+        // the model warm even after the user switched live transcription off.
+        guard liveAISettings.runsLivePipeline || forLiveRecording else { return }
         transcription.prewarm(language: languageSettings.current.rawValue)
     }
 
@@ -2606,6 +2673,15 @@ struct MilaApp: App {
     /// app: the case that matters most is live transcription ON at record
     /// start and switched OFF mid-recording — the recording must keep its warm
     /// model until it stops and its drain finishes, then release it.
+    ///
+    /// `stoppingOrFinalizing` retains on its own, even for a recording that
+    /// never ran the live pipeline, on purpose: since #356 a new recording can
+    /// start during the previous one's drain, and the new start overwrites
+    /// `recordingRunsLivePipeline` with ITS decision (provisionally in
+    /// `beginStarting`, the moment the start is accepted, then for real in
+    /// `prepareLivePipeline`) while the old live drain still needs the model.
+    /// The cost in batch-only mode is only that a release waits for finalize
+    /// to clear.
     static func localModelRetentionRequired(
         livePipelineEnabled: Bool,
         recordingRunsLivePipeline: Bool,
@@ -2623,14 +2699,27 @@ struct MilaApp: App {
     /// recording keeps its snapshotted pipeline through Stop even when the
     /// user changes the setting to OFF partway through the recording.
     private var needsWarmLocalModel: Bool {
-        let liveRecording = session.state == .recording || session.state == .paused
         let postStop = actions.isStoppingRecording || actions.isFinalizingRecording
         return Self.localModelRetentionRequired(
             livePipelineEnabled: liveAISettings.runsLivePipeline,
             recordingRunsLivePipeline: actions.recordingRunsLivePipeline,
-            recordingActive: liveRecording,
+            recordingActive: recordingCaptureActive,
             stoppingOrFinalizing: postStop,
             remoteActive: remoteTranscriptionSettings.isActive)
+    }
+
+    /// A capture is up or being brought up. The bring-up counts:
+    /// `prepareLivePipeline` snapshots `recordingRunsLivePipeline` BEFORE
+    /// `session.start`, which can take seconds on a Bluetooth mic (#291)
+    /// while `session.state` is still `.idle`. Without it, switching live
+    /// transcription off in that window released the model the recording
+    /// was about to run live on. Pairing it with `recordingRunsLivePipeline`
+    /// is sound only because `beginStarting` refreshes that flag the moment
+    /// a start begins; before that refresh, the permission check would have
+    /// read the previous recording's decision.
+    private var recordingCaptureActive: Bool {
+        session.state == .recording || session.state == .paused
+            || actions.isStartingRecording
     }
 
     /// Apply preference changes synchronously. Turning retention back on also
@@ -2640,7 +2729,10 @@ struct MilaApp: App {
         let retains = needsWarmLocalModel
         let wasRetaining = transcription.retainsLocalModel
         transcription.updateLocalModelRetention(retains)
-        if retains, !wasRetaining { prewarmDefaultModel() }
+        if retains, !wasRetaining {
+            prewarmDefaultModel(
+                forLiveRecording: actions.recordingRunsLivePipeline && recordingCaptureActive)
+        }
     }
 
     /// True when the process is hosting an XCTest run — either an XCUITest
@@ -2742,6 +2834,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
 
     private var didShutDown = false
     private var screenLockObserversInstalled = false
+    private var windowChromeObserversInstalled = false
     /// `.milaconfig` / `.milashare` URLs delivered by a cold launch
     /// (double-click while Mila was not running) before `wireDelegate()`
     /// connected the importers. Drained by `flushBufferedOpens()`.
@@ -2800,6 +2893,12 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         route(configURLs: configURLs, shareURLs: shareURLs)
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // From launch, not from the main window's first appearance — see
+        // `startScreenLockObserversIfNeeded`.
+        startScreenLockObserversIfNeeded()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Quit (Cmd+Q or the menu item) must never show the background
         // explanation or hide a window on the way out.
@@ -2842,6 +2941,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// main window's `.onAppear` can run more than once.
     func configureMenuBar(actions: QuickActionsController,
                           transcription: TranscriptionService,
+                          liveAISettings: LiveAISettings,
                           session: RecordingSession,
                           postRecording: PostRecordingCoordinator,
                           shareImporter: RecordingShareImporter,
@@ -2860,7 +2960,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                     sessionState: session.state,
                     isStoppingRecording: actions.isStoppingRecording,
                     isCaptureStartInFlight: actions.captureStartInFlight,
-                    isPreparingModel: transcription.isPreparingModel,
+                    isPreparingModel: actions.modelPreparationBlocksRecordStart,
                     isImporting: shareImporter.isImporting
                         || shareImporter.isStaging
                         || Self.isFileImport(actions.activeJob),
@@ -2901,6 +3001,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                               configImporter.objectWillChange.eraseToAnyPublisher(),
                               store.objectWillChange.eraseToAnyPublisher(),
                               updater.objectWillChange.eraseToAnyPublisher(),
+                              liveAISettings.$transcribeWhileRecording.map { _ in () }.eraseToAnyPublisher(),
+                              liveAISettings.$forceLiveAIOnLowEndHardware.map { _ in () }.eraseToAnyPublisher(),
                               Self.menuBarTranscriptionChanges(transcription)
                           ])
     }
@@ -2999,9 +3101,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// because there is no recipient app to paste into once the screen is
     /// locked.
     ///
-    /// Idempotent — `wireDelegate()` fires every time SwiftUI re-runs
-    /// `.onAppear`, and we MUST NOT register two observers for the same
-    /// event.
+    /// Installed at launch (`applicationDidFinishLaunching`), not when the
+    /// main window first appears: the dictation hotkeys work from launch and
+    /// a recording can start from the menu bar, so a lock or sleep before any
+    /// window is open must still stop them (#437).
+    ///
+    /// Idempotent — `wireDelegate()` also calls it, every time SwiftUI
+    /// re-runs `.onAppear`, and we MUST NOT register two observers for the
+    /// same event.
     func startScreenLockObserversIfNeeded() {
         guard !screenLockObserversInstalled else { return }
         screenLockObserversInstalled = true
@@ -3030,6 +3137,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             name: NSNotification.Name("com.apple.screenIsLocked"),
             object: nil
         )
+    }
+
+    /// The window-chrome observers. Wired with the main window
+    /// (`wireDelegate()`), as before, so the first pass below still finds
+    /// that window. Idempotent for the same reason as the lock observers.
+    func startWindowChromeObserversIfNeeded() {
+        guard !windowChromeObserversInstalled else { return }
+        windowChromeObserversInstalled = true
 
         // Kill the inconsistent toolbar separator (a thin hairline that
         // appears under the toolbar in the detail pane but not in the
@@ -3195,22 +3310,41 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// abandoned and never becomes a recording, instead of coming up after
     /// the wake and running unattended (#321). Nothing to flush, so no await.
     @objc private func handleWillSleep(_ notification: Notification) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if let actions = self.actions {
-                if actions.isStartingRecording {
-                    print("Sleep guard: abandoning the recording that is still starting")
-                    actions.abandonStartingRecording(reason: .systemSleep)
-                } else if actions.isRecording {
-                    print("Sleep guard: stopping recording before system sleeps")
-                    await actions.stopBecauseOfSleep()
-                }
-            }
-            if let dictation = self.dictation, case .recording = dictation.state {
-                print("Sleep guard: cancelling dictation before system sleeps")
-                await dictation.cancelInFlight()
+        Task { @MainActor [weak self] in await self?.pauseForSleep() }
+    }
+
+    /// The body of `handleWillSleep`. Internal so tests can drive the guard
+    /// without posting a real sleep notification.
+    func pauseForSleep() async {
+        let dictationTeardown = beginDictationCancel(
+            "Sleep guard: cancelling dictation before system sleeps")
+        if let actions {
+            if actions.isStartingRecording {
+                print("Sleep guard: abandoning the recording that is still starting")
+                actions.abandonStartingRecording(reason: .systemSleep)
+            } else if actions.isRecording {
+                print("Sleep guard: stopping recording before system sleeps")
+                await actions.stopBecauseOfSleep()
             }
         }
+        await dictationTeardown?.value
+    }
+
+    /// The dictation half of the sleep and lock guards, done FIRST and
+    /// without waiting: stopping a meeting recording can take seconds, and a
+    /// dictation cancelled only after that could open its microphone or
+    /// paste into the lock screen meanwhile (#437). Everything the cancel
+    /// does to the dictation happens before this returns. The task it hands
+    /// back is the microphone teardown, already running (off the main actor,
+    /// alongside the meeting stop), for the guard to await last.
+    ///
+    /// A dictation still starting reads `.idle`, so this asks `isInFlight`,
+    /// not the state. `.transcribing` counts too: the pass cannot be
+    /// stopped, but its paste must be (see `DictationController.cancelInFlight`).
+    private func beginDictationCancel(_ message: String) -> Task<Void, Never>? {
+        guard let dictation, dictation.isInFlight else { return nil }
+        print(message)
+        return dictation.beginCancelInFlight()
     }
 
     /// System woke. Nudge the controller so its `sleepInterruption`
@@ -3237,27 +3371,56 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// firing, so reaching here means the user explicitly locked the screen.
     ///
     /// A recording still being started is abandoned rather than stopped —
-    /// same reasoning as in `handleWillSleep` (#321).
-    private func pauseForScreenLock(reason: String) async {
-        guard let actions else { return }
-        if actions.isStartingRecording {
-            print("Screen-lock guard: abandoning the recording that is still starting (\(reason))")
-            actions.abandonStartingRecording(reason: .screenLock)
-        } else if actions.isRecording {
-            print("Screen-lock guard: stopping active recording (\(reason))")
-            await actions.stopRecording()
+    /// same reasoning as in `handleWillSleep` (#321). So is a dictation
+    /// (#437).
+    ///
+    /// Internal so tests can drive the guard without a real screen lock.
+    func pauseForScreenLock(reason: String) async {
+        // The dictation first: see `beginDictationCancel`. A final pass
+        // still running when the screen locks would otherwise paste into the
+        // lock screen once it finishes.
+        let dictationTeardown = beginDictationCancel(
+            "Screen-lock guard: cancelling active dictation (\(reason))")
+        // `if let`, not a `guard let actions` at the top: that used to skip
+        // the dictation, so a lock with no quick-actions controller wired
+        // never cancelled one (#437).
+        if let actions {
+            if actions.isStartingRecording {
+                print("Screen-lock guard: abandoning the recording that is still starting (\(reason))")
+                actions.abandonStartingRecording(reason: .screenLock)
+            } else if actions.isRecording {
+                print("Screen-lock guard: stopping active recording (\(reason))")
+                await actions.stopRecording()
+            }
         }
-        if let dictation, case .recording = dictation.state {
-            print("Screen-lock guard: cancelling active dictation (\(reason))")
-            await dictation.cancelInFlight()
-        }
+        await dictationTeardown?.value
     }
 
     private func gracefulShutdown() async {
+        // Before the first await: from here on a dictation hotkey does
+        // nothing. A dictation started in one of the suspensions below would
+        // come after the dictation cancel, and nothing would stop it.
+        dictation?.beginShutdown()
         await postCommand?.shutdown()
         // Stop any active recording / dictation cleanly so AVAudioEngine and
         // SCStream release the user's mic / screen-recording grant.
         await session?.cancelAll()
+        // The cancel stops the dictation's live transcriber before its first
+        // await, so no new live pass starts on the engine that
+        // `transcription.shutdown()` frees below; it then waits for the mic's
+        // teardown, for at most `DictationController.recorderTeardownDeadline`.
+        // A sleep or screen-lock cancel still waiting for the microphone has
+        // already set the state to `.idle`, and then this returns at once. A
+        // dictation still starting when the quit began is not waited for:
+        // `beginShutdown()` above tripped its bring-up, so the mic does not
+        // come on. If it came up anyway, the start begins stopping it, and
+        // the exit is the backstop when that teardown has not returned by
+        // then. A stop still tearing the recorder down saves its clip
+        // without a final pass when it resumes. If it has not resumed yet,
+        // this waits for it: the same teardown deadline, then the save, a
+        // synchronous main-actor write that would hold this up anyway (see
+        // `DictationController.beginCancelInFlight`), so the exit does
+        // not lose that clip (#437).
         await dictation?.cancelInFlight()
         // Tear down the URLSession <-> ModelManager retain cycle and cancel
         // in-flight downloads.

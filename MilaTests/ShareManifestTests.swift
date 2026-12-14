@@ -246,7 +246,9 @@ final class ShareManifestTests: XCTestCase {
             calendarEvent: CalendarEventMatch(
                 title: "Weekly sync", start: created.addingTimeInterval(-120), end: created,
                 calendarName: "Work",
-                attendees: [.init(name: "Daniel", email: "daniel@example.com")]))
+                attendees: [.init(name: "Daniel", email: "daniel@example.com")]),
+            // The sender's last failure; set so the key-set test sees the key.
+            transcriptionFailureReason: "Remote server returned HTTP 400.")
     }
 
     func test_payload_strips_machine_specific_fields_and_keeps_content() throws {
@@ -356,6 +358,11 @@ final class ShareManifestTests: XCTestCase {
             // sharing a recording is not consent to pass those on. The title
             // it gave the recording travels as `title`.
             "calendarEvent",
+            // Why the SENDER's last transcription failed (#376). It can quote
+            // the sender's transcription server, API key mask included, and
+            // the receiver imports a completed transcript, which has no
+            // failure to explain.
+            "transcriptionFailureReason",
         ]
         let storeEncoder = JSONEncoder()
         storeEncoder.dateEncodingStrategy = .iso8601

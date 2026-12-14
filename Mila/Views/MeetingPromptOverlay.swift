@@ -17,7 +17,7 @@ extension QuickActionsController: MeetingRecordingActions {
     var meetingRecordingURL: URL? { isRecording ? session.fileURL : nil }
     var canStartMeetingRecording: Bool {
         activeJob == .none && !captureStartInFlight && !isStoppingRecording
-            && !transcription.isPreparingModel
+            && !modelPreparationBlocksRecordStart
     }
     var meetingRecordingChanges: AnyPublisher<Void, Never> {
         $activeJob.map { _ in () }.eraseToAnyPublisher()
