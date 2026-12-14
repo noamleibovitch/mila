@@ -1711,6 +1711,23 @@ enum LLMRunner {
         kill(process.processIdentifier, signal)
     }
 
+    /// Send `signal` to the CLI's whole process group when it leads one
+    /// (`processGroup(ledBy:)`), otherwise to the CLI alone, and only while
+    /// the CLI is still running: once Foundation has reaped it, its pid (and
+    /// so, once its helpers are gone, its group id) can be reused by an
+    /// unrelated process, and `Process.terminate()` on a finished process,
+    /// which this replaces, was a no-op. A cancel can arrive in that window
+    /// (after the reap, before `run` returns). The deliberate post-reap
+    /// sweep, `terminateHelpers(of:)`, is the one exception, and says why.
+    static func sendSignal(_ signal: Int32, to process: Process, group: pid_t?) {
+        guard process.isRunning else { return }
+        if let group {
+            killpg(group, signal)
+        } else {
+            kill(process.processIdentifier, signal)
+        }
+    }
+
     /// The ONE working directory every LLM CLI invocation is chdir'd into.
     ///
     /// Two requirements meet here, and a single stable directory is the only
