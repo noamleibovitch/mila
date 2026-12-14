@@ -39,10 +39,6 @@ final class MeetingEndStopUITests: XCTestCase {
         assertToggle(toggle, isOn: true)
         let settings = app.windows.containing(.any, identifier: "meetings.stopWhenMeetingEnds").firstMatch
         XCTAssertTrue(settings.exists)
-        let attachment = XCTAttachment(screenshot: settings.screenshot())
-        attachment.name = "meeting-end-stop-opt-in"
-        attachment.lifetime = .keepAlways
-        add(attachment)
         // Target Settings explicitly so focus cannot redirect Cmd+W.
         let close = settings.buttons["_XCUI:CloseWindow"]
         XCTAssertTrue(close.isHittable)
