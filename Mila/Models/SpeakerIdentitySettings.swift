@@ -23,7 +23,11 @@ import Combine
 /// Calendar suggestions can also use this name to match a confirmed
 /// speaker label against the current user's entry on the invite.
 ///
-/// Local only: the name is never sent to the LLM.
+/// The suggestion is made locally: the name is not sent to the LLM for it.
+/// It IS sent to the summary's LLM provider when the summary prompt uses
+/// `{{MY_NAME}}` (`SummaryPromptContext.resolveVariables`), and once accepted
+/// as a speaker's name it is a label like any other, sent with the transcript
+/// wherever speaker names are.
 @MainActor
 final class SpeakerIdentitySettings: ObservableObject {
 

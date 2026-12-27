@@ -441,31 +441,38 @@ final class OfflineVoiceEmbedderTests: XCTestCase {
                      "a stranger stays unnamed rather than borrowing the only stored profile")
     }
 
-    /// The summary waits on `awaitMatch` so it is written with the names the
-    /// match supplies. When it returns, those names must be on the row.
-    func test_awaitMatch_returns_once_the_names_are_on_the_row() async throws {
+    /// The summary a pass starts waits on `awaitMatch` before building its
+    /// call, so the names have to be on the row when it returns — and only
+    /// that recording's match counts.
+    func test_awaitMatch_waits_for_that_recordings_match_only() async throws {
         let w = try makeWorld(threshold: 0.7)
         w.profiles.updateProfile(name: "Alice", embedding: aliceStored, sampleCount: 10)
-        w.probe.returns(["SPEAKER_00": aliceSpeaking])
+        w.probe.returns(["SPEAKER_00": aliceSpeaking, "SPEAKER_01": strangerSpeaking])
 
         w.embedder.matchAfterPass(recordingID: w.recordingID)
-        XCTAssertNil(row(w).speakerNames["SPEAKER_00"], "precondition: the match runs async")
-        await w.embedder.awaitMatch(for: w.recordingID, timeout: 10)
+        let otherWaited = await w.embedder.awaitMatch(for: UUID())
+        XCTAssertFalse(otherWaited, "another recording's match is not waited for")
 
-        XCTAssertEqual(row(w).speakerNames["SPEAKER_00"], "Alice")
+        let waited = await w.embedder.awaitMatch(for: w.recordingID)
+        XCTAssertTrue(waited)
+        XCTAssertEqual(row(w).speakerNames["SPEAKER_00"], "Alice",
+                       "the match's names are on the row when the wait returns")
+        let again = await w.embedder.awaitMatch(for: w.recordingID)
+        XCTAssertFalse(again, "nothing left to wait for")
     }
 
-    /// No stored profile means no match is started, and the summary must not
-    /// be held up waiting for one.
-    func test_awaitMatch_returns_at_once_when_no_match_was_started() async throws {
-        let w = try makeWorld(threshold: 0.7)
-        w.embedder.matchAfterPass(recordingID: w.recordingID)
+    /// An on-demand learn writes a profile, not labels, so it is not what a
+    /// summary waits for.
+    func test_awaitMatch_does_not_wait_for_an_on_demand_learn() async throws {
+        let w = try makeWorld()
+        w.probe.returns(["SPEAKER_00": aliceSpeaking])
+        w.store.setSpeakerName("Alice", forSpeaker: "SPEAKER_00", recordingID: w.recordingID)
+        w.embedder.learnNamedSpeaker(recordingID: w.recordingID,
+                                     rawID: "SPEAKER_00", name: "Alice")
 
-        let started = Date()
-        await w.embedder.awaitMatch(for: w.recordingID, timeout: 10)
-
-        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
-        XCTAssertEqual(w.probe.callCount, 0)
+        let waited = await w.embedder.awaitMatch(for: w.recordingID)
+        XCTAssertFalse(waited)
+        await w.embedder.awaitPending()
     }
 
     /// **Finding: auto-matching ignored the user's similarity slider**,

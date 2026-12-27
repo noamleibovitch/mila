@@ -64,6 +64,22 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
         sel.extend(to: ids[2])
         XCTAssertEqual(sel.ids, [ids[2]])
+        XCTAssertEqual(sel.anchor, ids[2], "the next ⇧-click ranges from here")
+        sel.extend(to: ids[0])
+        XCTAssertEqual(sel.ids, Set(ids))
+    }
+
+    /// ⌘A sets no anchor. A ⇧-click after it must not fall back to a toggle
+    /// and uncheck the row the user clicked.
+    func test_shift_click_after_select_all_keeps_every_row() {
+        let ids = (0..<5).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+
+        sel.selectAllVisible()
+        sel.extend(to: ids[3])
+
+        XCTAssertEqual(sel.ids, Set(ids))
     }
 
     func test_select_all_takes_every_visible_row() {
@@ -97,6 +113,89 @@ final class RecordingMultiSelectionTests: XCTestCase {
         XCTAssertNil(sel.anchor, "a ⇧-click range can't start from a row that's gone")
     }
 
+    /// The bar's Select All is disabled while every visible row is checked.
+    /// A recording arriving in such a list changes that without changing
+    /// `ids`, so the selection must publish for the bar to re-enable it.
+    func test_a_row_joining_a_fully_checked_list_re_enables_select_all() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(Array(ids[0...1]))
+        sel.selectAllVisible()
+        XCTAssertTrue(sel.allVisibleSelected)
+        var publishes = 0
+        let sub = sel.objectWillChange.sink { publishes += 1 }
+        defer { sub.cancel() }
+
+        sel.setVisible(ids)
+
+        XCTAssertFalse(sel.allVisibleSelected)
+        XCTAssertEqual(publishes, 1)
+
+        sel.setVisible(ids)
+        XCTAssertEqual(publishes, 1, "the same order again changes nothing")
+    }
+
+    /// A list appearing (or changing) with nothing checked must not publish:
+    /// every row and context menu observing the selection would re-render.
+    func test_a_list_with_nothing_checked_publishes_nothing_on_order_changes() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        var publishes = 0
+        let sub = sel.objectWillChange.sink { publishes += 1 }
+        defer { sub.cancel() }
+
+        sel.setVisible(ids)
+        sel.setVisible(Array(ids.reversed()))
+        sel.setVisible([])
+
+        XCTAssertEqual(publishes, 0)
+    }
+
+    /// Dragging one of several checked rows onto a folder or the Trash moves
+    /// all of them, as in Finder. Any other row drags alone.
+    func test_a_drag_from_a_checked_row_carries_the_whole_selection() {
+        let ids = (0..<4).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+        XCTAssertEqual(sel.dragIDs(for: ids[1]), [ids[1]], "nothing checked")
+
+        sel.toggle(ids[3])
+        XCTAssertEqual(sel.dragIDs(for: ids[3]), [ids[3]], "the only checked row")
+
+        sel.toggle(ids[1])
+        XCTAssertEqual(sel.dragIDs(for: ids[3]), [ids[1], ids[3]], "every checked row, in list order")
+        XCTAssertEqual(sel.dragIDs(for: ids[0]), [ids[0]], "an unchecked row drags alone")
+        XCTAssertEqual(RecordingDragPayload(id: ids[0]).ids, [ids[0]])
+    }
+
+    /// What `ContentView` does when the list itself goes away with the
+    /// sidebar selection unchanged (Home's search cleared): nothing stays
+    /// checked for a bulk action, and ⌘A has no rows to take.
+    func test_a_list_that_goes_away_leaves_nothing_selected() {
+        let ids = (0..<3).map { _ in UUID() }
+        let sel = RecordingMultiSelection()
+        sel.setVisible(ids)
+        sel.toggle(ids[0])
+        sel.extend(to: ids[2])
+
+        sel.setVisible([])
+
+        XCTAssertTrue(sel.isEmpty)
+        XCTAssertNil(sel.anchor)
+        XCTAssertTrue(sel.visibleOrder.isEmpty)
+    }
+
+    /// The Delete key and the context menu's Delete both use this, so
+    /// trashing the open recording either way ends in the same list.
+    func test_trashing_the_open_recording_returns_to_its_folder() {
+        var rec = Recording(title: "A", source: .meeting, audioFileName: "A.m4a")
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .defaultFolder)
+        rec.folder = "Work"
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: ["Work"]), .folder("Work"))
+        XCTAssertEqual(SidebarSelection.afterTrashing(rec, folders: []), .defaultFolder,
+                       "a folder deleted meanwhile falls back to All Transcriptions")
+    }
+
     func test_an_empty_permanent_delete_request_is_ignored() {
         let sel = RecordingMultiSelection()
         sel.requestPermanentDelete([])
@@ -105,13 +204,21 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
     // MARK: - Keys
 
+    /// What `charactersIgnoringModifiers` reports for the Delete keys.
+    private static let deleteCharacters: [UInt16: String] = [
+        RecordingListKey.deleteKeyCode: "\u{7F}",
+        RecordingListKey.forwardDeleteKeyCode: "\u{F728}",
+    ]
+
     func test_delete_and_command_delete_remain_distinct() {
-        for code in [RecordingListKey.deleteKeyCode, RecordingListKey.forwardDeleteKeyCode] {
-            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: []), .delete)
-            XCTAssertEqual(RecordingListKey.classify(keyCode: code, modifiers: .command), .commandDelete)
+        for (code, chars) in Self.deleteCharacters {
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, characters: chars, modifiers: []), .delete)
+            XCTAssertEqual(RecordingListKey.classify(keyCode: code, characters: chars, modifiers: .command),
+                           .commandDelete)
         }
         // Forward delete reports fn on laptop keyboards; Caps Lock is noise.
         XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.forwardDeleteKeyCode,
+                                                 characters: "\u{F728}",
                                                  modifiers: [.function, .capsLock]), .delete)
     }
 
@@ -119,16 +226,57 @@ final class RecordingMultiSelectionTests: XCTestCase {
     /// recording.
     func test_other_delete_chords_are_ignored() {
         for mods: NSEvent.ModifierFlags in [.option, .shift, .control, [.command, .shift]] {
-            XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.deleteKeyCode, modifiers: mods),
+            XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.deleteKeyCode,
+                                                   characters: "\u{7F}", modifiers: mods),
                          "\(mods)")
         }
     }
 
     func test_select_all_and_escape() {
-        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.aKeyCode, modifiers: .command), .selectAll)
-        XCTAssertNil(RecordingListKey.classify(keyCode: RecordingListKey.aKeyCode, modifiers: []))
-        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.escapeKeyCode, modifiers: []), .clearSelection)
-        XCTAssertNil(RecordingListKey.classify(keyCode: 13 /* w */, modifiers: .command))
+        XCTAssertEqual(RecordingListKey.classify(keyCode: 0, characters: "a", modifiers: .command), .selectAll)
+        XCTAssertEqual(RecordingListKey.classify(keyCode: 0, characters: "A", modifiers: [.command, .capsLock]),
+                       .selectAll, "Caps Lock reports a capital A")
+        XCTAssertNil(RecordingListKey.classify(keyCode: 0, characters: "a", modifiers: []))
+        XCTAssertNil(RecordingListKey.classify(keyCode: 0, characters: "A", modifiers: [.command, .shift]))
+        XCTAssertNil(RecordingListKey.classify(keyCode: 0, characters: "a", modifiers: [.command, .option]))
+        XCTAssertEqual(RecordingListKey.classify(keyCode: RecordingListKey.escapeKeyCode,
+                                                 characters: "\u{1B}", modifiers: []), .clearSelection)
+        XCTAssertNil(RecordingListKey.classify(keyCode: 13, characters: "w", modifiers: .command))
+    }
+
+    /// A key-down as macOS reports it: `characters` with the modifiers
+    /// applied, `charactersIgnoringModifiers` without them.
+    private func keyDown(_ keyCode: UInt16, characters: String, ignoringModifiers: String,
+                         modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                       timestamp: 0, windowNumber: 0, context: nil,
+                                       characters: characters,
+                                       charactersIgnoringModifiers: ignoringModifiers,
+                                       isARepeat: false, keyCode: keyCode))
+    }
+
+    /// ⌘A is the key that types "a" WITH ⌘ held, wherever it sits and
+    /// whatever it types without ⌘. The character pairs are what the layouts
+    /// produce for key code 0 (QWERTY's A) and 12 (QWERTY's Q).
+    func test_select_all_follows_the_keyboard_layout() throws {
+        let qwertyA: UInt16 = 0, qwertyQ: UInt16 = 12
+        // Hebrew and Russian type their own letter on the key, and "a" with ⌘.
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "ש")),
+                       .selectAll, "Hebrew ⌘A")
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "א")),
+                       .selectAll, "Hebrew-QWERTY ⌘A")
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "ф")),
+                       .selectAll, "Russian ⌘A")
+        // AZERTY swaps the A and Q keys, with ⌘ held too: ⌘Q must still
+        // reach the app to quit it.
+        XCTAssertNil(RecordingListKey.classify(try keyDown(qwertyA, characters: "q", ignoringModifiers: "q")),
+                     "AZERTY ⌘Q")
+        XCTAssertEqual(RecordingListKey.classify(try keyDown(qwertyQ, characters: "a", ignoringModifiers: "a")),
+                       .selectAll, "AZERTY ⌘A")
+        // Typing "a" without ⌘ is not Select All on any layout.
+        XCTAssertNil(RecordingListKey.classify(try keyDown(qwertyA, characters: "a", ignoringModifiers: "a",
+                                                           modifiers: [])))
+        XCTAssertNil(RecordingListKey.classify(keyCode: qwertyA, characters: nil, modifiers: .command))
     }
 
     func test_typing_in_an_editable_text_view_keeps_the_keys() {
@@ -140,7 +288,7 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
         XCTAssertTrue(RecordingListKeyMonitor.Coordinator.isEditingText(editable))
         XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(readOnly),
-                       "a selectable transcript is not text entry; Delete still trashes the recording")
+                       "a selectable transcript is not text entry")
         XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(label))
         XCTAssertFalse(RecordingListKeyMonitor.Coordinator.isEditingText(nil))
     }
@@ -196,6 +344,8 @@ final class RecordingMultiSelectionTests: XCTestCase {
         store.assign(ids: ids, toFolder: "1:1")
         XCTAssertEqual(store.folders, ["1:1"])
         XCTAssertEqual(store.recordings(inFolder: "1:1").count, 2)
+        let reloaded = RecordingStore(rootDirectory: tempRoot)
+        XCTAssertEqual(Set(reloaded.recordings(inFolder: "1:1").map(\.id)), ids)
 
         store.assign(ids: ids, toFolder: nil)
         XCTAssertEqual(store.unfiledRecordings().count, 2)

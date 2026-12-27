@@ -52,6 +52,13 @@ final class RecordingStore: ObservableObject {
     /// those two agree.
     var onSpeakerIDAbsorbed: ((_ recordingID: UUID, _ sourceRawID: String, _ targetRawID: String) -> Void)?
 
+    /// Called once a naming, un-naming, merge or reattachment has been handed
+    /// to the background writer, after the hooks above. Voice recognition
+    /// uses it with `whenSaved` to learn when the name reaches the disk: until
+    /// then the voice profile holds a contribution a crash would leave
+    /// without its name (#433).
+    var onSpeakerChangeHandedOff: ((_ recordingID: UUID) -> Void)?
+
     /// Called after the user removed lines from a recording's transcript
     /// ("Delete Segment(s)" / "End Conversation Here", island-io/mila#357),
     /// with the row as it now stands. The recording's own files are already
@@ -64,17 +71,21 @@ final class RecordingStore: ObservableObject {
     var onTranscriptLinesRemoved: ((Recording) -> Void)?
 
     /// Emits the ids of recordings that were just permanently deleted, from
-    /// both removal primitives — `permanentlyDelete(_:)` and `emptyTrash()`
-    /// — after the rows have left `recordings`. Every caller that throws a
-    /// recording away for good (context menu, Queue "Remove", discard sheet,
-    /// the short-empty auto-drop, "Empty Recently Deleted") goes through one
-    /// of those two, so a subscriber here hears about all of them without
-    /// each call site having to remember it.
+    /// every removal primitive — `permanentlyDelete(_:)`,
+    /// `permanentlyDelete(ids:)` and `emptyTrash()` (which goes through the
+    /// second) — after the rows have left `recordings`. Every caller that
+    /// throws a recording away for good (context menu, Queue "Remove",
+    /// discard sheet, the short-empty auto-drop, "Empty Recently Deleted",
+    /// a bulk or Delete-key delete in Recently Deleted) goes through one of
+    /// them, so a subscriber here hears about all of them without each call
+    /// site having to remember it.
     ///
     /// `RecordingSummarizer` subscribes to cancel a summary call still out
     /// for a deleted row: otherwise the `claude -p` / `cursor-agent` child
     /// runs to completion, holding one of its `maxConcurrent` slots and
     /// spending an LLM call on output that has nowhere to go.
+    /// `TranscriptionService` subscribes to stop a transcription still queued
+    /// or running for one (a trashed recording can still have one).
     ///
     /// A subject rather than an `on…` closure because the subscriber lives
     /// on an object (with its own cancellable bag), not in `MilaApp.init`,
@@ -487,6 +498,10 @@ final class RecordingStore: ObservableObject {
         recordingsDirectory.appendingPathComponent(recording.subtitleFileName)
     }
 
+    /// Names every audio file Mila creates in the recordings folder. The
+    /// `<UTC stamp>-<6 hex>` ending is also how Mila recognises its own files
+    /// there: change it only together with `isMintedAudioFileName`, which must
+    /// keep accepting the old shape.
     func freshAudioURL(suggestedName: String? = nil) -> URL {
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
@@ -494,6 +509,17 @@ final class RecordingStore: ObservableObject {
         let base = (suggestedName?.isEmpty == false ? suggestedName! : "Recording")
             + " " + stamp + "-" + suffix
         return recordingsDirectory.appendingPathComponent(base + ".wav")
+    }
+
+    /// Whether `name` (one extension, any type) ends the way `freshAudioURL`
+    /// ends a name, i.e. Mila created the file. The recordings folder can be
+    /// one the user already keeps other files in, so anything that adopts or
+    /// deletes a file no recording points at has to ask this first (#474).
+    nonisolated static func isMintedAudioFileName(_ name: String) -> Bool {
+        (name as NSString).deletingPathExtension.range(
+            of: #" [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-[0-9A-F]{6}\z"#,
+            options: .regularExpression
+        ) != nil
     }
 
     /// Written before returning, unlike an edit (#406). A crash before a
@@ -857,10 +883,7 @@ final class RecordingStore: ObservableObject {
         if let i = recordings.firstIndex(where: { $0.id == recordingID }) {
             recordings[i].speakerNameSuggestions.removeAll { $0.speaker == rawID }
         }
-        // The hooks above have already saved the voice profile. A background
-        // write would let a crash keep the fold but lose the name, and naming
-        // the speaker again would fold the same observation twice (#406).
-        persistNow()
+        persistSpeakerChange(recordingID)
         if recordings[idx].status == .completed {
             TranscriptExporter.writeSRT(for: recordings[idx], in: recordingsDirectory)
         }
@@ -988,10 +1011,7 @@ final class RecordingStore: ObservableObject {
         // `onSpeakerUnnamed` to correct the profile it went into.
         guard recordings[idx].speakerNames[rawID] == nil else { return }
         recordings[idx].speakerNames[rawID] = trimmed
-        // Synchronous like `setSpeakerName`: the profile already holds this
-        // speaker's contribution, so a name lost to a crash would be typed
-        // again and fold it a second time.
-        persistNow()
+        persistSpeakerChange(recordingID)
         if recordings[idx].status == .completed {
             TranscriptExporter.writeSRT(for: recordings[idx], in: recordingsDirectory)
         }
@@ -1021,7 +1041,7 @@ final class RecordingStore: ObservableObject {
             }
         }
         retireSpeaker(sourceRawID, into: targetRawID, at: idx, recordingID: recordingID)
-        persistNow()  // the profile hooks have run: see `setSpeakerName`
+        persistSpeakerChange(recordingID)
         // Re-resolve: `retireSpeaker` ran caller-supplied hooks, and an index
         // held across a callback is only valid while nothing reorders or
         // removes a row. Nothing wired today does, which is exactly why this
@@ -1049,7 +1069,7 @@ final class RecordingStore: ObservableObject {
             // now the target — the same thing a merge does, and it gets the
             // same bookkeeping.
             retireSpeaker(prev, into: targetRawID, at: recIdx, recordingID: recordingID)
-            persistNow()  // the profile hooks have run: see `setSpeakerName`
+            persistSpeakerChange(recordingID)
         } else {
             persist()
         }
@@ -1719,7 +1739,8 @@ final class RecordingStore: ObservableObject {
     }
 
     /// Bulk form of `assign(_:toFolder:)` for a multi-selection: same folder
-    /// normalization, one persist for the whole batch. Trashed rows are
+    /// normalization and the same write, once for the whole batch: on disk
+    /// before returning only when the move creates a folder. Trashed rows are
     /// skipped, as a trashed row has no "Move to Folder" either. Returns how
     /// many recordings were filed.
     @discardableResult
@@ -1729,18 +1750,25 @@ final class RecordingStore: ObservableObject {
         let target: String? = trimmed.map { input in
             folders.first { $0.caseInsensitiveCompare(input) == .orderedSame } ?? input
         }
+        // Edited as a local copy and published once: changing a `@Published`
+        // array in place copies all of it and publishes once per row, which
+        // is quadratic for a select-all on a large library.
+        var updated = recordings
         var count = 0
-        for idx in recordings.indices where ids.contains(recordings[idx].id) && !recordings[idx].isTrashed {
-            recordings[idx].folder = target
+        for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
+            updated[idx].folder = target
             count += 1
         }
         guard count > 0 else { return 0 }
+        recordings = updated
         if let target, !folders.contains(target) {
             folders.append(target)
             folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             persistFolders()
+            persistNow()  // same turn as folders.json, as in `assign(_:toFolder:)`
+        } else {
+            persist()
         }
-        persist()
         return count
     }
 
@@ -1911,24 +1939,32 @@ final class RecordingStore: ObservableObject {
     @discardableResult
     func softDelete(ids: Set<UUID>) -> Int {
         let now = Date()
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
         var count = 0
-        for idx in recordings.indices where ids.contains(recordings[idx].id) && !recordings[idx].isTrashed {
-            recordings[idx].deletedAt = now
+        for idx in updated.indices where ids.contains(updated[idx].id) && !updated[idx].isTrashed {
+            updated[idx].deletedAt = now
             count += 1
         }
-        if count > 0 { persistNow() }
+        guard count > 0 else { return 0 }
+        recordings = updated
+        persistNow()
         return count
     }
 
     /// Bulk restore from "Recently Deleted". Returns how many were restored.
     @discardableResult
     func restore(ids: Set<UUID>) -> Int {
+        // A local copy, published once — see `assign(ids:toFolder:)`.
+        var updated = recordings
         var count = 0
-        for idx in recordings.indices where ids.contains(recordings[idx].id) && recordings[idx].isTrashed {
-            recordings[idx].deletedAt = nil
+        for idx in updated.indices where ids.contains(updated[idx].id) && updated[idx].isTrashed {
+            updated[idx].deletedAt = nil
             count += 1
         }
-        if count > 0 { persist() }
+        guard count > 0 else { return 0 }
+        recordings = updated
+        persist()
         return count
     }
 
@@ -2405,6 +2441,12 @@ final class RecordingStore: ObservableObject {
     /// for transcription. Returns the list of newly-added recordings so
     /// the caller can decide whether to re-persist.
     ///
+    /// Only files Mila named (`isMintedAudioFileName`) or a dropped row names
+    /// are taken. A recovered row is transcribed, then compressed, which
+    /// deletes its WAV, or auto-dropped when short and silent, which deletes
+    /// it too. Another program's `.wav` in a folder the user chose must never
+    /// enter that path (#474).
+    ///
     /// An orphan can also be the audio of a `recordings.json` row that failed
     /// to decode (`salvaged`, keyed by audio file name). That changes four
     /// things:
@@ -2451,8 +2493,10 @@ final class RecordingStore: ObservableObject {
         func isRecoverable(_ url: URL) -> Bool {
             let name = url.lastPathComponent
             let ext = url.pathExtension.lowercased()
-            guard ext == "wav" || (salvaged[name] != nil && AudioTrimmer.supportedExtensions.contains(ext))
-            else { return false }
+            let isOurs = salvaged[name] != nil
+                ? ext == "wav" || AudioTrimmer.supportedExtensions.contains(ext)
+                : ext == "wav" && Self.isMintedAudioFileName(name)
+            guard isOurs else { return false }
             return !referenced.contains(name) && audioSize(url) != nil
         }
         func baseName(_ name: String) -> String { (name as NSString).deletingPathExtension }
@@ -2570,6 +2614,28 @@ final class RecordingStore: ObservableObject {
         writer.enqueue(recordings, to: storeURL)
     }
 
+    /// `persist()` for a change to who a speaker is, whose voice-profile hooks
+    /// have already saved `speaker-profiles.json`.
+    ///
+    /// This is a background write like any other, so naming never waits for a
+    /// whole-library encode, and naming N speakers in a loop is written once
+    /// or twice rather than N times. A crash can therefore keep the voice and
+    /// lose the name; the profile carries a note of every contribution whose
+    /// name is not known to be on disk, so naming the speaker again replaces
+    /// it instead of counting the voice twice (`VoiceProfile.unsavedNames`).
+    private func persistSpeakerChange(_ recordingID: UUID) {
+        persist()
+        onSpeakerChangeHandedOff?(recordingID)
+    }
+
+    /// Run `body` once `recordings.json` holds every change made so far: at
+    /// once if it already does. While writes keep failing it waits, and it
+    /// is dropped if this session cannot write the store at all.
+    func whenSaved(_ body: @escaping @MainActor () -> Void) {
+        guard !storeIsUnreadable else { return }
+        writer.whenWritten(storeURL, body)
+    }
+
     /// Encode and write the library before returning, and report whether
     /// `recordings.json` on disk now reflects the in-memory store. `false`
     /// means a separate process still reads the previous contents — see
@@ -2587,11 +2653,8 @@ final class RecordingStore: ObservableObject {
     /// - a folder rename or delete, and a move that creates a folder,
     ///   written in the same turn as `folders.json`, so a crash cannot
     ///   bring an old folder back or leave a new one empty;
-    /// - naming, merging or retiring a speaker, whose voice-profile hooks
-    ///   have already saved `speaker-profiles.json` (a crash must not keep
-    ///   the fold and lose the name), reattaching a name after a re-key (the
-    ///   profile already holds that voice), and deferring a transcription,
-    ///   which the launch sweep would otherwise restart;
+    /// - deferring a transcription, which the launch sweep would otherwise
+    ///   restart;
     /// - `add`, since a lost row cannot be rebuilt from its audio (see
     ///   there);
     /// - an audio trim, which has already replaced the file the row

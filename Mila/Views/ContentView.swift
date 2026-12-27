@@ -19,7 +19,18 @@ struct ContentView: View {
     @State private var selection: SidebarSelection? = .home
     @State private var search: String = ""
     /// Rows checked in the visible recordings list for a bulk action.
-    @StateObject private var multiSelection = RecordingMultiSelection()
+    /// `@State`, not `@StateObject`, so ContentView does not observe it: a
+    /// ⌘-click would otherwise re-run this body and, through it, the list's
+    /// filtering (#408). The rows, the bulk bar and
+    /// `PermanentDeleteConfirmation` observe it; this view only reads it
+    /// when a key arrives.
+    @State private var multiSelection = RecordingMultiSelection()
+    /// The open recording has transcript lines selected
+    /// (`TranscriptLinesSelectedKey`): Delete is theirs, not the recording's.
+    @State private var openRecordingHasLineSelection = false
+    /// The open recording the Delete key asked to move to the trash, waiting
+    /// on the confirmation.
+    @State private var pendingTrashRecordingID: UUID?
     /// `search` after a short pause, handed to the recordings lists. Each
     /// list re-filters every transcript whenever its body runs, and a new
     /// query is one of the things that makes it run, so the query must not
@@ -43,6 +54,11 @@ struct ContentView: View {
             ZStack(alignment: .top) {
                 detailContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Read here, inside the detail column, so the value goes
+                    // back to false once no recording is open.
+                    .onPreferenceChange(TranscriptLinesSelectedKey.self) { selected in
+                        openRecordingHasLineSelection = selected
+                    }
 
                 VStack(spacing: 8) {
                     if let progress = activeDownloadProgress() {
@@ -62,26 +78,19 @@ struct ContentView: View {
                     }
                 }
                 .padding(.top, 8)
-
-                // The floating RecordingChip used to be the only "you
-                // are recording" indicator. With the new always-on live
-                // recording view (which has its own header strip + a
-                // running timer in the corner), the chip would just
-                // double up the timer in the top-right corner AND hide
-                // part of the toolbar pickers underneath. Show the
-                // chip only when the user navigated away from the
-                // recording view (sidebar selection ≠ home).
-                if actions.isRecording, (selection ?? .home) != .home {
-                    HStack {
-                        Spacer()
-                        RecordingChip()
-                            .padding(.top, 12)
-                            .padding(.trailing, 16)
-                    }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
             }
             .toolbar {
+                // The recording chip lives in the toolbar, where it has a
+                // place of its own. It used to float over the top-right of
+                // the detail pane, on top of whatever was there: on a
+                // recording's page, its header buttons (#462). Home has its
+                // own live recording view with a timer and controls, so the
+                // chip shows only once the user has navigated away from it.
+                if actions.isRecording, (selection ?? .home) != .home {
+                    ToolbarItem(placement: .primaryAction) {
+                        RecordingChip()
+                    }
+                }
                 // Empty Trash sits on the leading side and only while the
                 // Recently Deleted view is open — a destructive bulk action
                 // has no place in the toolbar of a normal recordings list.
@@ -117,20 +126,30 @@ struct ContentView: View {
         // Leaving a list (or opening a recording from it) drops the bulk
         // selection, as switching folders does in Finder.
         .onChange(of: selection) { _, _ in multiSelection.clear() }
+        // So does a list that goes away while `selection` stays put: Home's
+        // search results when the query is cleared, or a recording's live
+        // view taking over. Rows checked there are no longer on screen, and
+        // a bulk action (the sidebar's context menu) must not reach them.
+        .onChange(of: isShowingRecordingList) { _, showing in
+            if !showing { multiSelection.setVisible([]) }
+        }
+        .modifier(PermanentDeleteConfirmation(multi: multiSelection,
+                                              title: permanentDeleteTitle(for:),
+                                              onConfirm: confirmPermanentDelete(_:)))
         .confirmationDialog(
-            permanentDeleteTitle,
+            trashOpenRecordingTitle,
             isPresented: Binding(
-                get: { multiSelection.pendingPermanentDelete != nil },
-                set: { if !$0 { multiSelection.pendingPermanentDelete = nil } }
+                get: { pendingTrashRecordingID != nil },
+                set: { if !$0 { pendingTrashRecordingID = nil } }
             ),
             titleVisibility: .visible
         ) {
-            Button("Delete Permanently", role: .destructive) {
-                confirmPermanentDelete()
+            Button("Move to Trash", role: .destructive) {
+                confirmTrashOpenRecording()
             }
             Button("Cancel", role: .cancel) { }
         } message: {
-            Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
+            Text("You can restore it from Recently Deleted.")
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search")
         .task(id: search) {
@@ -327,6 +346,8 @@ struct ContentView: View {
         case .category, .defaultFolder, .folder:
             return true
         case .home:
+            // The debounced query, as Home's routing uses (#408): the raw
+            // one turns non-empty a moment before Home shows the results.
             return !shouldShowLiveAIRecordingView
                 && !debouncedSearch.trimmingCharacters(in: .whitespaces).isEmpty
         case .queue, .more, .recording:
@@ -334,8 +355,7 @@ struct ContentView: View {
         }
     }
 
-    private var permanentDeleteTitle: String {
-        let ids = multiSelection.pendingPermanentDelete ?? []
+    private func permanentDeleteTitle(for ids: Set<UUID>) -> String {
         if ids.count == 1, let rec = store.recordings.first(where: { ids.contains($0.id) }) {
             return "Delete \u{201C}\(rec.title)\u{201D} permanently?"
         }
@@ -364,8 +384,8 @@ struct ContentView: View {
     }
 
     /// Checked rows in a list go to the trash (or, in the trash, ask to be
-    /// deleted for good). With nothing checked, the open recording does the
-    /// same, and the pane falls back to the folder it was filed in.
+    /// deleted for good). With nothing checked, the open recording asks to do
+    /// the same.
     private func deleteFromKeyboard() -> Bool {
         if isShowingRecordingList {
             guard !multiSelection.isEmpty else { return false }
@@ -379,22 +399,38 @@ struct ContentView: View {
         }
         guard let id = selectedRecordingID,
               let rec = store.recordings.first(where: { $0.id == id }) else { return false }
+        // Selected transcript lines are what a Delete is about (⌘⌫ removes
+        // them). Never the whole recording, nor even a dialog offering it,
+        // which a user who meant the lines could confirm by reflex.
+        guard !openRecordingHasLineSelection else { return false }
         if rec.isTrashed {
             multiSelection.requestPermanentDelete([id])
         } else {
-            store.softDelete(rec)
-            if let folder = rec.folder, store.folders.contains(folder) {
-                selection = .folder(folder)
-            } else {
-                selection = .defaultFolder
-            }
+            // Unlike a checked row, an open recording was never picked for
+            // deletion, so a stray keypress (a Backspace just after Return
+            // committed a title edit) must not trash it on its own.
+            pendingTrashRecordingID = id
         }
         return true
     }
 
-    private func confirmPermanentDelete() {
-        guard let ids = multiSelection.pendingPermanentDelete else { return }
-        multiSelection.pendingPermanentDelete = nil
+    private var trashOpenRecordingTitle: String {
+        let title = pendingTrashRecordingID
+            .flatMap { id in store.recordings.first(where: { $0.id == id }) }?.title
+        return title.map { "Move \u{201C}\($0)\u{201D} to Trash?" } ?? "Move this recording to Trash?"
+    }
+
+    private func confirmTrashOpenRecording() {
+        guard let id = pendingTrashRecordingID else { return }
+        pendingTrashRecordingID = nil
+        guard let rec = store.recordings.first(where: { $0.id == id }), !rec.isTrashed else { return }
+        store.softDelete(rec)
+        if selectedRecordingID == id {
+            selection = .afterTrashing(rec, folders: store.folders)
+        }
+    }
+
+    private func confirmPermanentDelete(_ ids: Set<UUID>) {
         // An open trashed recording that is about to vanish: land on the
         // trash list rather than the "Recording not found" placeholder.
         if let id = selectedRecordingID, ids.contains(id) {
@@ -550,6 +586,36 @@ struct ContentView: View {
                     description: Text("The recording may have been deleted.")
                 )
             }
+        }
+    }
+}
+
+/// The one permanent-delete confirmation, which the bulk bar, the context
+/// menu and the Delete key all ask for through `RecordingMultiSelection`.
+/// A modifier of its own because it has to observe the selection to present,
+/// and `ContentView` must not (see `multiSelection` there).
+private struct PermanentDeleteConfirmation: ViewModifier {
+    @ObservedObject var multi: RecordingMultiSelection
+    let title: (Set<UUID>) -> String
+    let onConfirm: (Set<UUID>) -> Void
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            title(multi.pendingPermanentDelete ?? []),
+            isPresented: Binding(
+                get: { multi.pendingPermanentDelete != nil },
+                set: { if !$0 { multi.pendingPermanentDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Permanently", role: .destructive) {
+                guard let ids = multi.pendingPermanentDelete else { return }
+                multi.pendingPermanentDelete = nil
+                onConfirm(ids)
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
         }
     }
 }
@@ -737,8 +803,8 @@ private struct RecordingChip: View {
 
     var body: some View {
         // One read of the paused state for the whole chip — the dot, the
-        // clock and the capsule border must agree, or a paused recording
-        // still reads as live from the border alone.
+        // clock and (before macOS 26) the capsule border must agree, or a
+        // paused recording still reads as live from one of them.
         let paused = session.state == .paused
         return HStack(spacing: 10) {
             Circle()
@@ -762,17 +828,33 @@ private struct RecordingChip: View {
             .buttonStyle(.borderless)
             .help("Stop recording")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(
-            Capsule().strokeBorder((paused ? Color.orange : Color.red).opacity(0.4), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.1), radius: 6, y: 2)
+        .modifier(RecordingChipChrome(paused: paused))
     }
 }
 
-/// The floating recording chip's half of the "can't reach the transcription
+/// The recording chip's capsule, which only older systems need. From macOS 26
+/// the toolbar draws its own glass capsule around each item, so a second one
+/// inside it would look doubled; the chip just needs a little side padding
+/// there to match its neighbours.
+private struct RecordingChipChrome: ViewModifier {
+    let paused: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content.padding(.horizontal, 6)
+        } else {
+            content
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder((paused ? Color.orange : Color.red).opacity(0.4), lineWidth: 1)
+                )
+        }
+    }
+}
+
+/// The toolbar recording chip's half of the "can't reach the transcription
 /// server" warning (#355): the full banner lives in `LiveAIRecordingView`,
 /// which is only on screen on Home, and the chip is what shows everywhere
 /// else. Its own leaf so only this icon observes `LiveTranscriber`, not the

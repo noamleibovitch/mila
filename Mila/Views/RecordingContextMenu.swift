@@ -98,8 +98,10 @@ private struct RecordingContextMenu: ViewModifier {
                                 titleVisibility: .visible) {
                 Button("Delete Permanently", role: .destructive) {
                     store.permanentlyDelete(recording)
+                    // To the trash list it was deleted from, as the Delete
+                    // key does (`ContentView.confirmPermanentDelete`).
                     if case .recording(let id) = selection, id == recording.id {
-                        selection = .home
+                        selection = .category(.recentlyDeleted)
                     }
                 }
                 Button("Cancel", role: .cancel) { }
@@ -265,8 +267,10 @@ private struct RecordingContextMenu: ViewModifier {
             Divider()
             Button("Delete", role: .destructive) {
                 store.softDelete(recording)
+                // Where the Delete key goes too, so both ways of trashing
+                // the open recording leave the user in the same place.
                 if case .recording(let id) = selection, id == recording.id {
-                    selection = .home
+                    selection = .afterTrashing(recording, folders: store.folders)
                 }
             }
         }

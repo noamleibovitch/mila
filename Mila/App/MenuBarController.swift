@@ -18,10 +18,12 @@ final class MenuBarController: ObservableObject {
         /// True once an accepted start has actually claimed the job.
         var startBegan: @MainActor () -> Bool
         /// Any existing UI state that needs the main window on screen
-        /// (errors, permission alerts, rename/import sheets).
-        var blockingState: @MainActor () -> Bool
-        /// Reveals the resident main window only if it is hidden/minimized.
-        var revealIfHidden: @MainActor () -> Void
+        /// (errors, permission alerts, rename/import sheets), split by
+        /// whether the user's own action raised it.
+        var blockingState: @MainActor () -> MenuBarBlockingState
+        /// Reveals the resident main window only if it is hidden/minimized,
+        /// with or without taking focus.
+        var revealIfHidden: @MainActor (MenuBarRevealMode) -> Void
         /// Restores the registered main window; false when there is none.
         var restoreMainWindow: @MainActor () -> Bool
     }
@@ -37,10 +39,20 @@ final class MenuBarController: ObservableObject {
     private var observations: Set<AnyCancellable> = []
     private var defaultsObserver: NSObjectProtocol?
     private var actionInFlight = false
+    /// Which action holds `actionInFlight`. A Stop gives the guard up early
+    /// (see `stopAwaitingHandBack`), so its own late finish must not clear
+    /// the guard of an action that started after it.
+    private var actionGeneration = 0
+    /// A menu Stop holds the guard only until the controller hands the job
+    /// back. `stopRecording` keeps running through the live-pipeline drain
+    /// after that (seconds, or a minute with a slow server) while a new
+    /// recording is already allowed (issue #356); holding the guard for the
+    /// drain left an enabled Start that did nothing.
+    private var stopAwaitingHandBack = false
     /// Testable read-only view of the single-action guard. Kept out of the
     /// published surface so it never drives UI updates.
     var isPerformingAction: Bool { actionInFlight }
-    private var lastBlockingState = false
+    private var lastBlockingState = MenuBarBlockingState()
     private var hasRefreshed = false
 
     init(settingsDefaults: UserDefaults = .standard) {
@@ -82,26 +94,51 @@ final class MenuBarController: ObservableObject {
 
     /// Recompute the leaf's published state. Safe to call from any of the
     /// subscribed low-frequency publishers and from tests.
+    ///
+    /// Publishes only what changed. This runs on every `UserDefaults` write
+    /// in the process (window-frame autosave included) and on every publish
+    /// of the observed controllers, and an `@Published` assignment fires
+    /// `objectWillChange` even when the value is the same — which would
+    /// redraw the status item each time.
     func refresh() {
+        refresh(userIsActing: actionInFlight)
+    }
+
+    /// `userIsActing`: one of the menu's own actions is in flight, so
+    /// blocking UI that comes up now is the result of the user's click
+    /// (see `MenuBarPolicy.reveal(from:to:userIsActing:)`).
+    private func refresh(userIsActing: Bool) {
         guard let runtime else {
-            status = .ready
-            canStart = false
-            canStop = false
-            sourceCaption = nil
+            publish(status: .ready, canStart: false, canStop: false, sourceCaption: nil)
             return
         }
         let input = currentInput(runtime)
-        status = MenuBarPolicy.status(for: input)
-        canStart = MenuBarPolicy.canStart(input)
-        canStop = MenuBarPolicy.canStop(input)
-        sourceCaption = MenuBarPolicy.sourceCaption(for: input)
+        if stopAwaitingHandBack && MenuBarPolicy.stopHasHandedBack(input) {
+            // The drain still running inside `stop()` is not the menu's to
+            // wait for: from here a Start is accepted everywhere else too.
+            stopAwaitingHandBack = false
+            actionInFlight = false
+        }
+        publish(status: MenuBarPolicy.status(for: input),
+                canStart: MenuBarPolicy.canStart(input),
+                canStop: MenuBarPolicy.canStop(input),
+                sourceCaption: MenuBarPolicy.sourceCaption(for: input))
 
         let blocking = runtime.blockingState()
-        if hasRefreshed && blocking && !lastBlockingState {
-            runtime.revealIfHidden()
+        if hasRefreshed,
+           let mode = MenuBarPolicy.reveal(from: lastBlockingState, to: blocking,
+                                           userIsActing: userIsActing) {
+            runtime.revealIfHidden(mode)
         }
         lastBlockingState = blocking
         hasRefreshed = true
+    }
+
+    private func publish(status: MenuBarStatus, canStart: Bool, canStop: Bool, sourceCaption: String?) {
+        if self.status != status { self.status = status }
+        if self.canStart != canStart { self.canStart = canStart }
+        if self.canStop != canStop { self.canStop = canStop }
+        if self.sourceCaption != sourceCaption { self.sourceCaption = sourceCaption }
     }
 
     var recordTitle: String {
@@ -125,10 +162,11 @@ final class MenuBarController: ObservableObject {
 
         if stopRequested {
             guard MenuBarPolicy.canStop(input) else { refresh(); return }
-            actionInFlight = true
+            let action = beginAction()
+            stopAwaitingHandBack = true
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.finishAction() }
+                defer { self.finishAction(action) }
                 guard MenuBarPolicy.canStop(self.currentInput(runtime)) else { return }
                 await runtime.stop()
             }
@@ -137,20 +175,20 @@ final class MenuBarController: ObservableObject {
 
         guard MenuBarPolicy.canStart(input) else { refresh(); return }
         let sources = MenuBarSourceSettings.read(from: settingsDefaults)
-        actionInFlight = true
+        let action = beginAction()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.finishAction() }
+            defer { self.finishAction(action) }
             // The Task can start a runloop turn after the menu click. Check
             // again before entering the shared toggle, which can also Stop.
             guard MenuBarPolicy.canStart(self.currentInput(runtime)) else { return }
             await runtime.start(sources.microphone, sources.appAudio)
             // A refused start with no error state must not leave the user
             // staring at a menu that silently did nothing. A permission/error
-            // transition is revealed exactly once by `finishAction()`'s
+            // transition is revealed exactly once by `finishAction(_:)`'s
             // blocking-state refresh instead (never twice).
-            if !runtime.startBegan() && !runtime.blockingState() {
-                runtime.revealIfHidden()
+            if !runtime.startBegan() && !runtime.blockingState().isBlocking {
+                runtime.revealIfHidden(.activating)
             }
         }
     }
@@ -162,9 +200,23 @@ final class MenuBarController: ObservableObject {
         runtime?.restoreMainWindow() ?? false
     }
 
-    private func finishAction() {
-        actionInFlight = false
-        refresh()
+    private func beginAction() -> Int {
+        actionGeneration &+= 1
+        actionInFlight = true
+        return actionGeneration
+    }
+
+    private func finishAction(_ action: Int) {
+        // Blocking UI the action raised is still the user's doing in this
+        // last refresh, though the guard is released first.
+        let wasActing = action == actionGeneration && actionInFlight
+        // A Stop that already handed the guard back finishes after its drain;
+        // by then a newer action may own the guard.
+        if action == actionGeneration {
+            actionInFlight = false
+            stopAwaitingHandBack = false
+        }
+        refresh(userIsActing: wasActing)
     }
 
     private func currentInput(_ runtime: Runtime) -> MenuBarStatusInput {

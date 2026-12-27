@@ -69,10 +69,13 @@ struct MenuBarStatusInput {
     var activeJob: QuickActionsController.ActiveJob = .none
     var sessionState: RecordingSession.State = .idle
     var isStoppingRecording = false
-    /// Synchronous bring-up window, before `activeJob` becomes `.starting`.
+    /// Synchronous bring-up before the controller publishes its starting job.
     var isCaptureStartInFlight = false
-    var isPreparingModel = false
-    /// A share import or a file import is holding/occupying the app.
+    var isModelPreparationBlockingStart = false
+    /// A share import or a file import is in progress. Shown in the status
+    /// only, not a Start gate: Home's Record button has no share-import gate
+    /// either, and a file import already holds Start through its
+    /// `.importingFile` job.
     var isImporting = false
     /// Transcription/diarization job state — never `progress`.
     var isTranscriptionBusy = false
@@ -80,12 +83,57 @@ struct MenuBarStatusInput {
     var appAudioEnabled = true
 }
 
+/// UI in the main window that waits for the user, split by what raised it,
+/// because that decides whether revealing a hidden window may take focus
+/// (`MenuBarPolicy.reveal(from:to:userIsActing:)`).
+struct MenuBarBlockingState: Equatable {
+    /// A prompt that follows something the user did: a permission alert
+    /// after a Start, the rename sheet after a Stop, an import they opened.
+    var userPrompt = false
+    /// An alert Mila raised on its own: `TranscriptionService.lastError`,
+    /// which a failed remote-server check or the live transcriber sets in
+    /// the middle of a recording, while the user is in another app (a call).
+    var backgroundAlert = false
+
+    var isBlocking: Bool { userPrompt || backgroundAlert }
+}
+
+/// How `MenuBarWindowController.revealIfHidden(_:)` brings a hidden main
+/// window back.
+enum MenuBarRevealMode: Equatable {
+    /// Key, front and Mila active, as Open Mila does. For a prompt the
+    /// user's own action raised: they are already dealing with Mila.
+    case activating
+    /// In front of other apps' windows, without activating Mila or making
+    /// the window key. For an alert Mila raised on its own: visible, while
+    /// keystrokes keep going to the app the user is in.
+    case withoutFocus
+}
+
 enum MenuBarPolicy {
+    /// The reveal a change in blocking UI calls for, if any. Each kind
+    /// fires on its own false→true edge, so a prompt that follows the
+    /// user's action still reveals with focus while an earlier background
+    /// alert is up. A background alert that comes up while one of the
+    /// menu's own actions is in flight (`userIsActing`) is the result of
+    /// that click, a refused Start typically, and takes focus like a prompt.
+    static func reveal(from old: MenuBarBlockingState,
+                       to new: MenuBarBlockingState,
+                       userIsActing: Bool) -> MenuBarRevealMode? {
+        if new.userPrompt && !old.userPrompt { return .activating }
+        if new.backgroundAlert && !old.backgroundAlert {
+            return userIsActing ? .activating : .withoutFocus
+        }
+        return nil
+    }
+
     /// Priority: a stop or start in flight, then active capture (paused or
-    /// running), then model preparation, background transcription work and
-    /// imports, then the idle states. Active capture deliberately outranks
-    /// preparation/processing: the user's recording is the thing they must
-    /// still be able to stop from the menu.
+    /// running), then model preparation, imports and background
+    /// transcription work, then the idle states. Active capture deliberately
+    /// outranks preparation/processing: the user's recording is the thing
+    /// they must still be able to stop from the menu. Importing outranks
+    /// processing because a file import transcribes as it goes, and its
+    /// `.importingFile` job is what holds Start: the title has to name that.
     static func status(for input: MenuBarStatusInput) -> MenuBarStatus {
         if input.isStoppingRecording || input.sessionState == .stopping {
             return .stopping
@@ -99,14 +147,14 @@ enum MenuBarPolicy {
         if isCaptureJob(input.activeJob) {
             return input.sessionState == .paused ? .paused : .recording
         }
-        if input.isPreparingModel {
+        if input.isModelPreparationBlockingStart {
             return .preparing
-        }
-        if input.isTranscriptionBusy {
-            return .processing
         }
         if input.isImporting {
             return .importing
+        }
+        if input.isTranscriptionBusy {
+            return .processing
         }
         if !input.microphoneEnabled && !input.appAudioEnabled {
             return .chooseSource
@@ -120,10 +168,10 @@ enum MenuBarPolicy {
     /// capture internals.
     static func canStart(_ input: MenuBarStatusInput) -> Bool {
         guard input.activeJob == .none else { return false }
-        guard !input.isStoppingRecording else { return false }
-        guard !input.isCaptureStartInFlight else { return false }
-        guard !input.isPreparingModel else { return false }
-        guard !input.isImporting else { return false }
+        // The same two stop signals `status` and `canStop` read, so Start is
+        // never offered under a "Stopping Recording" title.
+        guard !input.isStoppingRecording, input.sessionState != .stopping else { return false }
+        guard !input.isCaptureStartInFlight, !input.isModelPreparationBlockingStart else { return false }
         return input.microphoneEnabled || input.appAudioEnabled
     }
 
@@ -132,6 +180,16 @@ enum MenuBarPolicy {
     static func canStop(_ input: MenuBarStatusInput) -> Bool {
         guard !input.isStoppingRecording, input.sessionState != .stopping else { return false }
         return isCaptureJob(input.activeJob)
+    }
+
+    /// True once a stop has handed the job back: no capture job and no stop
+    /// in progress. `QuickActionsController.stopRecording` gets here before
+    /// its live-pipeline drain, which can take many more seconds, and a new
+    /// recording may start from this point on (issue #356).
+    static func stopHasHandedBack(_ input: MenuBarStatusInput) -> Bool {
+        !isCaptureJob(input.activeJob)
+            && !input.isStoppingRecording
+            && input.sessionState != .stopping
     }
 
     static func isCaptureJob(_ job: QuickActionsController.ActiveJob) -> Bool {
@@ -143,22 +201,29 @@ enum MenuBarPolicy {
         }
     }
 
-    /// Idle-only caption describing exactly what Start will capture. It is
-    /// deliberately absent while busy or recording so the menu never claims
-    /// a source that is not the one currently being captured.
+    static let chooseSourceCaption = "Turn on Microphone or App audio in Open Mila to start."
+
+    /// Caption describing exactly what Start will capture, or why it can't.
+    /// Deliberately absent while capture is live or changing, so the menu
+    /// never claims a source that is not the one currently being captured.
+    /// It follows `canStart`, not the status: "Start records …" only when
+    /// Start is enabled, and nothing when something else holds it (model
+    /// preparation, a file import), because the status already names that.
+    /// A missing source is always explained, since it would still hold
+    /// Start once the rest clears.
     static func sourceCaption(for input: MenuBarStatusInput) -> String? {
         switch status(for: input) {
-        case .ready:
-            switch (input.microphoneEnabled, input.appAudioEnabled) {
-            case (true, true): return "Start records the microphone and app audio."
-            case (true, false): return "Start records the microphone."
-            case (false, true): return "Start records app audio."
-            case (false, false): return "Turn on a source in Open Mila to record."
-            }
-        case .chooseSource:
-            return "Turn on Microphone or App audio in Open Mila to start."
-        default:
+        case .stopping, .starting, .paused, .recording:
             return nil
+        case .preparing, .importing, .processing, .chooseSource, .ready:
+            break
+        }
+        guard input.microphoneEnabled || input.appAudioEnabled else { return chooseSourceCaption }
+        guard canStart(input) else { return nil }
+        switch (input.microphoneEnabled, input.appAudioEnabled) {
+        case (true, true): return "Start records the microphone and app audio."
+        case (true, false): return "Start records the microphone."
+        default: return "Start records app audio."
         }
     }
 }

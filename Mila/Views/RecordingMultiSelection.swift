@@ -19,7 +19,8 @@ final class RecordingMultiSelection: ObservableObject {
 
     /// Row order as the list shows it, top to bottom.
     private(set) var visibleOrder: [UUID] = []
-    /// Where a ⇧-click range starts: the last row toggled with ⌘-click.
+    /// Where a ⇧-click range starts: the last row toggled with ⌘-click, or
+    /// the row a ⇧-click picked when there was none.
     private(set) var anchor: UUID?
 
     var isEmpty: Bool { ids.isEmpty }
@@ -33,12 +34,15 @@ final class RecordingMultiSelection: ObservableObject {
     }
 
     /// Add every row between the anchor and `id`, inclusive. With no anchor
-    /// (or one that is no longer listed) it behaves like a ⌘-click.
+    /// (or one that is no longer listed) it adds just that row, which starts
+    /// the next range. Never a toggle: ⌘A sets no anchor, and a ⇧-click right
+    /// after it would otherwise uncheck the row it was meant to extend to.
     func extend(to id: UUID) {
         guard let anchor,
               let from = visibleOrder.firstIndex(of: anchor),
               let to = visibleOrder.firstIndex(of: id) else {
-            toggle(id)
+            ids.insert(id)
+            anchor = id
             return
         }
         ids.formUnion(visibleOrder[min(from, to)...max(from, to)])
@@ -54,10 +58,27 @@ final class RecordingMultiSelection: ObservableObject {
     }
 
     func setVisible(_ order: [UUID]) {
-        visibleOrder = order
         let pruned = ids.intersection(order)
+        // `allVisibleSelected` (the bar's Select All) depends on the order
+        // too, and the order is not published: a row arriving in a fully
+        // checked list makes Select All useful again with `ids` unchanged.
+        // Publish that flip alone, so a list appearing with nothing checked
+        // still costs its rows nothing.
+        let allSelectedAfter = !order.isEmpty && pruned.isSuperset(of: order)
+        if pruned == ids, allSelectedAfter != allVisibleSelected {
+            objectWillChange.send()
+        }
+        visibleOrder = order
         if pruned != ids { ids = pruned }
         if let anchor, !order.contains(anchor) { self.anchor = nil }
+    }
+
+    /// What a drag that starts on `id` carries: every checked row, in list
+    /// order, when `id` is one of several checked rows (as in Finder);
+    /// otherwise just `id`, checked or not.
+    func dragIDs(for id: UUID) -> [UUID] {
+        guard ids.count > 1, ids.contains(id) else { return [id] }
+        return visibleOrder.filter { ids.contains($0) }
     }
 
     func requestPermanentDelete(_ ids: Set<UUID>) {
@@ -76,10 +97,24 @@ enum RecordingListKey: Equatable {
 
     static let deleteKeyCode: UInt16 = 51
     static let forwardDeleteKeyCode: UInt16 = 117
-    static let aKeyCode: UInt16 = 0
     static let escapeKeyCode: UInt16 = 53
 
-    static func classify(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> RecordingListKey? {
+    static func classify(_ event: NSEvent) -> RecordingListKey? {
+        classify(keyCode: event.keyCode, characters: event.characters, modifiers: event.modifierFlags)
+    }
+
+    /// `characters` is the event's `characters`, which macOS produces with
+    /// the modifiers applied. Delete and Esc are matched by key code (they sit
+    /// in the same place on every layout); ⌘A by the character the key types
+    /// WITH ⌘ held:
+    /// - Key code 0 is A only on QWERTY. On AZERTY it types Q, and ⌘Q there
+    ///   must still quit rather than select every row.
+    /// - Hebrew and Russian type their own letter on that key (ש, ф), and
+    ///   `charactersIgnoringModifiers` reports that letter. With ⌘ held those
+    ///   layouts type "a", so matching `characters` keeps ⌘A working there.
+    static func classify(keyCode: UInt16,
+                         characters: String?,
+                         modifiers: NSEvent.ModifierFlags) -> RecordingListKey? {
         // Caps Lock, and the fn/keypad bits the forward-delete key carries on
         // some keyboards, don't change what the user meant.
         let mods = modifiers.intersection(.deviceIndependentFlagsMask)
@@ -88,13 +123,21 @@ enum RecordingListKey: Equatable {
         case deleteKeyCode, forwardDeleteKeyCode:
             if mods.isEmpty { return .delete }
             return mods == .command ? .commandDelete : nil
-        case aKeyCode:
-            return mods == .command ? .selectAll : nil
         case escapeKeyCode:
             return mods.isEmpty ? .clearSelection : nil
         default:
-            return nil
+            return mods == .command && characters?.lowercased() == "a" ? .selectAll : nil
         }
+    }
+}
+
+/// Whether the open recording has transcript lines selected (#357). A click
+/// on a line selects it, and while any is selected a Delete is about those
+/// lines, never about the recording: `ContentView` leaves the key alone.
+struct TranscriptLinesSelectedKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
     }
 }
 
@@ -156,8 +199,7 @@ struct RecordingListKeyMonitor: NSViewRepresentable {
                   window.isKeyWindow,
                   window.attachedSheet == nil,
                   !Self.isEditingText(window.firstResponder),
-                  let key = RecordingListKey.classify(keyCode: event.keyCode,
-                                                      modifiers: event.modifierFlags)
+                  let key = RecordingListKey.classify(event)
             else { return false }
             return handler(key)
         }
@@ -184,10 +226,13 @@ struct RecordingBulkActionBar: View {
     @State private var newFolderDraft = ""
 
     var body: some View {
-        // The sheet hangs off this always-present Group: filing into a new
-        // folder clears the selection, which removes the bar while the sheet
-        // is still closing.
-        Group {
+        // The sheet hangs off this VStack, which exists with or without the
+        // bar: filing into a new folder clears the selection, which removes
+        // the bar while the sheet is still closing, and a background change
+        // (rows leaving the list) can uncheck every row while the user is
+        // still typing. Not a `Group`, whose modifiers go to its children:
+        // with nothing checked there would be no view to host the sheet.
+        VStack(spacing: 0) {
             if !multi.isEmpty { bar }
         }
         .sheet(isPresented: $promptForNewFolder) {

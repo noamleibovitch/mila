@@ -343,6 +343,7 @@ struct MilaApp: App {
     @StateObject private var postRecording: PostRecordingCoordinator
     @StateObject private var diarizationSettings: DiarizationSettings
     @StateObject private var remoteTranscriptionSettings: RemoteTranscriptionSettings
+    @StateObject private var speechChunkingSettings: SpeechChunkingSettings
     @StateObject private var meetingDetectionSettings: MeetingDetectionSettings
     @StateObject private var meetingDetector: MeetingDetector
     @StateObject private var meetingPrompt: MeetingPromptCoordinator
@@ -489,10 +490,18 @@ struct MilaApp: App {
         // here so the same instance backs both the Settings UI and the
         // transcription router.
         let remoteSettings = RemoteTranscriptionSettings(managed: managedSettings)
+        // Cutting batch transcription at its silences (#465). Off until the
+        // user turns it on; the batch pass gets its own detector instance.
+        let speechChunking = SpeechChunkingSettings()
         let svc = TranscriptionService(store: store,
                                        modelManager: mgr,
                                        diarizationSettings: diarSettings,
-                                       remoteSettings: remoteSettings)
+                                       remoteSettings: remoteSettings,
+                                       speechChunking: speechChunking,
+                                       speechDetector: { () -> (any SpeechDetecting)? in
+                                           Bundle.main.path(forResource: "ggml-silero-v5.1.2", ofType: "bin")
+                                               .flatMap { try? SileroVAD(modelPath: $0) }
+                                       })
         let session = RecordingSession()
         let langSettings = RecordingLanguageSettings(managed: managedSettings)
         let audioSettings = AudioInputSettings()
@@ -869,25 +878,6 @@ struct MilaApp: App {
         actions.onSpeakerIDsRekeyed = { recordingID, newToOld in
             voiceSnapshots.remapSpeakerIDs(newToOld, in: recordingID)
         }
-        // Save a voice profile when a speaker is named — if the live
-        // diarizer observed that speaker *in that recording*, persist it.
-        // The store refuses writes while the feature is off; the guard here
-        // means an opted-out user's voice isn't so much as looked up.
-        //
-        // Resolved through the per-recording snapshot keyed on
-        // `recordingID`, never against the live pool. `SPEAKER_00` restarts from zero on every
-        // `reset()`, so a live-pool lookup silently returned the *current*
-        // recording's speaker for a name applied to an older one — writing a
-        // stranger's voice into the named profile. A recording with no
-        // snapshot resolves to nil and persists nothing, which is the honest
-        // answer: its pool is gone.
-        //
-        // The snapshot holds what was observed in that recording, not the
-        // pool's matching centroid — for a seeded speaker the latter carries
-        // weight already stored on disk, and folding it back counts it twice.
-        // This is the only place voice profiles are written, so a recognised
-        // speaker merges exactly once per recording.
-        let voiceLog = os.Logger(subsystem: "io.island.whisper.IslandWhisper", category: "VoiceProfile")
         // Voice recognition for the recordings the live pool never covered —
         // imports, batch-transcribed files, anything from before the feature
         // was switched on. Extracted into its own object rather than written
@@ -912,63 +902,10 @@ struct MilaApp: App {
                 return try await SpeakerDiarizer.embedSpeakers(
                     wavURL: url, pythonPath: pythonPath, speakerSegments: segments)
             })
-        store.onSpeakerNamed = { [offlineEmbedder] recordingID, rawID, name in
-            guard voiceSettings.isConfigured else { return }
-            if let observed = voiceSnapshots.observation(forSpeaker: rawID,
-                                                         in: recordingID) {
-                // Snapshot exists (live or batch) — save immediately.
-                profileStoreRef.updateProfile(
-                    name: name,
-                    embedding: observed.observedCentroid,
-                    sampleCount: observed.observedCount
-                )
-            } else {
-                // No observation for this speaker (an old recording, an
-                // import, or a batch pass whose extraction hasn't landed).
-                // Extract one on demand from their longest segment.
-                offlineEmbedder.learnNamedSpeaker(recordingID: recordingID,
-                                                  rawID: rawID, name: name)
-            }
-        }
-
-        // A raw `SPEAKER_NN` whose audio became another speaker's hands its
-        // observation over with it. Two things depend on this: the id comes
-        // back (`splitSegmentSpeaker` mints the lowest free number) and would
-        // otherwise resolve to the previous speaker's voice, and the store
-        // has just moved the source's profile contribution to the target, so
-        // the target's snapshot has to account for it or a later un-name
-        // cannot reverse the whole thing.
-        store.onSpeakerIDAbsorbed = { recordingID, sourceRawID, targetRawID in
-            voiceSnapshots.absorb(speaker: sourceRawID, into: targetRawID, in: recordingID)
-        }
-
-        // Reverse a profile merge when a speaker is un-named or renamed.
-        // Looks up the snapshot for what was merged when the speaker was
-        // originally named; if available, subtracts that observation from
-        // the old profile. If the snapshot has been evicted, the name is
-        // still cleared but the profile is left untouched (safe default).
-        store.onSpeakerUnnamed = { recordingID, rawID, previousName in
-            guard voiceSettings.isConfigured else { return }
-            if let observed = voiceSnapshots.observation(forSpeaker: rawID,
-                                                         in: recordingID) {
-                profileStoreRef.subtractObservation(
-                    name: previousName,
-                    embedding: observed.observedCentroid,
-                    sampleCount: observed.observedCount)
-            } else {
-                // No observation held: the snapshot was evicted (the LRU holds
-                // 20 recordings), or this speaker's was never taken. Leaving
-                // the profile alone is the safe direction, but it is not a
-                // clean outcome — whatever this speaker contributed when they
-                // were named STAYS under `previousName`, and the asymmetry is
-                // real: `onSpeakerNamed` can still *add*, through
-                // `OfflineVoiceEmbedder.learnNamedSpeaker`, which extracts a
-                // fresh observation on demand, while nothing can subtract one
-                // that is no longer held. So corrections here degrade to
-                // under-correcting, never to removing the wrong thing.
-                voiceLog.log("un-name: no snapshot for \(rawID, privacy: .public) — profile keeps this recording's contribution")
-            }
-        }
+        // Naming, un-naming and merging speakers reach the voice profiles
+        // through these hooks.
+        VoiceProfileNaming.connect(store, to: profileStoreRef, snapshots: voiceSnapshots,
+                                   settings: voiceSettings, offlineEmbedder: offlineEmbedder)
 
         // A pass that produced segments re-keyed every `SPEAKER_NN`, so the
         // service clears `speakerNames` wholesale — and that clear fires no
@@ -1001,7 +938,10 @@ struct MilaApp: App {
             // Let recognition write any names before the summary reads the
             // transcript. Other recordings can finish while this task waits.
             Task { @MainActor in
-                await offlineEmbedder.awaitMatch(for: rec.id, timeout: voiceMatchWait)
+                let recordingID = rec.id
+                _ = await BoundedWait.result(within: voiceMatchWait) {
+                    await offlineEmbedder.awaitMatch(for: recordingID)
+                }
                 if let coordinator {
                     await nameSuggester?.suggestFromCalendar(recordingID: rec.id, coordinator: coordinator,
                                                              refreshMatch: wasRetranscription)
@@ -1010,6 +950,20 @@ struct MilaApp: App {
                       settled.status == .completed, !settled.isTrashed else { return }
                 existingCallback?(settled, wasRetranscription)
             }
+        }
+
+        // The summary the callback above starts waits, bounded, for the
+        // names this match writes and (when its prompt uses `{{TITLE}}`) for
+        // the auto-title job, so neither arrives mid-call and makes it run
+        // twice. The match is registered in the same synchronous turn as the
+        // summary request, before the summary's task body can run. See
+        // `RecordingSummarizer.awaitAutomaticUpdates`.
+        summarizer.awaitAutomaticUpdates = { [weak offlineEmbedder, weak coordinator] recordingID, includingTitle in
+            var waited = await offlineEmbedder?.awaitMatch(for: recordingID) ?? false
+            if includingTitle, await coordinator?.awaitAutoTitle(for: recordingID) ?? false {
+                waited = true
+            }
+            return waited
         }
 
         // Auto-drop accidental short+empty captures (issue #61). A recording
@@ -1109,6 +1063,7 @@ struct MilaApp: App {
         _transcription = StateObject(wrappedValue: svc)
         _diarizationSettings = StateObject(wrappedValue: diarSettings)
         _remoteTranscriptionSettings = StateObject(wrappedValue: remoteSettings)
+        _speechChunkingSettings = StateObject(wrappedValue: speechChunking)
         _session = StateObject(wrappedValue: session)
         _actions = StateObject(wrappedValue: actions)
         _hotkeySettings = StateObject(wrappedValue: hotkeys)
@@ -1203,6 +1158,7 @@ struct MilaApp: App {
                 .of("transcription", svc),
                 .of("diarizationSettings", diarSettings),
                 .of("remoteTranscriptionSettings", remoteSettings),
+                .of("speechChunkingSettings", speechChunking),
                 .of("session", session),
                 .of("actions", actions),
                 .of("hotkeySettings", hotkeys),
@@ -1265,6 +1221,7 @@ struct MilaApp: App {
                 .environmentObject(postRecording)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
+                .environmentObject(speechChunkingSettings)
                 .environmentObject(liveAISettings)
                 .environmentObject(liveTranscriber)
                 .environmentObject(liveSpeakerDiarizer)
@@ -1295,7 +1252,7 @@ struct MilaApp: App {
                     #if DEBUG
                     seedUITestTranscriptIfRequested()
                     #endif
-                    await wireLiveAIPipeline()
+                    startLivePipelineWiringOnce()
                 }
                 .task { await injectFixtureWavIfRequested() }
                 .task { await runFinalizeRegressionIfRequested() }
@@ -1439,6 +1396,7 @@ struct MilaApp: App {
                 .environmentObject(llmSettings)
                 .environmentObject(diarizationSettings)
                 .environmentObject(remoteTranscriptionSettings)
+                .environmentObject(speechChunkingSettings)
                 .environmentObject(meetingDetectionSettings)
                 .environmentObject(liveAISettings)
                 .environmentObject(voiceMemosSettings)
@@ -1548,8 +1506,7 @@ struct MilaApp: App {
                                      postRecording: postRecording,
                                      shareImporter: shareImporter,
                                      configImporter: configImporter,
-                                     store: store,
-                                     updater: updater)
+                                     store: store)
         appDelegate.flushBufferedOpens()
         // Normally already done at launch; a no-op then.
         appDelegate.startScreenLockObserversIfNeeded()
@@ -1995,9 +1952,37 @@ struct MilaApp: App {
         return (samples, Double(sampleRate))
     }
 
+    /// Start `wireLiveAIPipeline` exactly once, for the life of the app.
+    ///
+    /// It used to run as the main window's own `.task`, which SwiftUI cancels
+    /// when that window closes — and Mila keeps running and recording with its
+    /// window closed (menu bar, hotkey, meeting prompt). With the observer gone
+    /// nothing armed the live transcriber for the next recording, while
+    /// `session.onLiveSamples` could still point at it: the next windowless
+    /// meeting was saved from whatever the transcriber held — in builds before
+    /// #317 an earlier meeting's whole transcript, copied into every later
+    /// recording until relaunch; since then at most the last ~30 s of the
+    /// buffer, saved as final. Reopening the window started a SECOND copy whose
+    /// first `.recording` event called `transcriber.start()` mid-recording and
+    /// wiped the live transcript so far, and every extra window added another.
+    ///
+    /// So the window's `.task` only kicks it off; the loop runs in an
+    /// unstructured task the delegate holds, which a closing window does not
+    /// cancel and a reopening one does not duplicate.
+    @MainActor
+    private func startLivePipelineWiringOnce() {
+        guard appDelegate.livePipelineWiring == nil else { return }
+        appDelegate.livePipelineWiring = Task { @MainActor in
+            await wireLiveAIPipeline()
+        }
+    }
+
     /// MilaApp is a struct so we can't `[weak self]` here — but every
     /// dependency is a `@StateObject` (reference type), which is what
     /// the closures actually need. Captured directly by reference.
+    ///
+    /// Runs for the life of the app — start it only through
+    /// `startLivePipelineWiringOnce()`.
     @MainActor
     private func wireLiveAIPipeline() async {
         let transcriber = liveTranscriber
@@ -2827,14 +2812,23 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     let menuBar = MenuBarController()
     let menuBarWindow: MenuBarWindowController
 
-    override init() {
-        menuBarWindow = MenuBarWindowController(defaults: MenuBarDefaults.resolve())
+    override convenience init() {
+        self.init(menuBarWindow: MenuBarWindowController(defaults: MenuBarDefaults.resolve()))
+    }
+
+    /// Tests pass a controller with a no-op `activate` and their own
+    /// defaults suite, so a restore never pulls the test host to the front.
+    init(menuBarWindow: MenuBarWindowController) {
+        self.menuBarWindow = menuBarWindow
         super.init()
     }
 
     private var didShutDown = false
     private var screenLockObserversInstalled = false
     private var windowChromeObserversInstalled = false
+    /// The live-pipeline observer (`MilaApp.wireLiveAIPipeline`), held here so
+    /// it lives as long as the app. See `MilaApp.startLivePipelineWiringOnce`.
+    var livePipelineWiring: Task<Void, Never>?
     /// `.milaconfig` / `.milashare` URLs delivered by a cold launch
     /// (double-click while Mila was not running) before `wireDelegate()`
     /// connected the importers. Drained by `flushBufferedOpens()`.
@@ -2922,7 +2916,8 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// Dock click / `open` on the running app brings the SAME resident window
     /// back (deminiaturizing first), rather than creating a second window.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        menuBarWindow.restoreMainWindow()
+        // AppKit should only handle reopening if we have no resident window.
+        !menuBarWindow.restoreMainWindow()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -2946,11 +2941,18 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                           postRecording: PostRecordingCoordinator,
                           shareImporter: RecordingShareImporter,
                           configImporter: MilaConfigImporter,
-                          store: RecordingStore,
-                          updater: UpdaterViewModel) {
+                          store: RecordingStore) {
         guard !menuBar.isConfigured else { return }
         menuBarWindow.statusProvider = { [weak menuBar] in
             menuBar?.currentStatus() ?? .ready
+        }
+        menuBarWindow.blockingStateProvider = {
+            Self.blockingUIState(actions: actions,
+                                 transcription: transcription,
+                                 postRecording: postRecording,
+                                 shareImporter: shareImporter,
+                                 configImporter: configImporter,
+                                 store: store).isBlocking
         }
 
         let runtime = MenuBarController.Runtime(
@@ -2960,7 +2962,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                     sessionState: session.state,
                     isStoppingRecording: actions.isStoppingRecording,
                     isCaptureStartInFlight: actions.captureStartInFlight,
-                    isPreparingModel: actions.modelPreparationBlocksRecordStart,
+                    isModelPreparationBlockingStart: actions.modelPreparationBlocksRecordStart,
                     isImporting: shareImporter.isImporting
                         || shareImporter.isStaging
                         || Self.isFileImport(actions.activeJob),
@@ -2977,16 +2979,15 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                 actions.isRecording || actions.isStartingRecording
             },
             blockingState: {
-                Self.hasBlockingUIState(actions: actions,
-                                        transcription: transcription,
-                                        postRecording: postRecording,
-                                        shareImporter: shareImporter,
-                                        configImporter: configImporter,
-                                        store: store,
-                                        updater: updater)
+                Self.blockingUIState(actions: actions,
+                                     transcription: transcription,
+                                     postRecording: postRecording,
+                                     shareImporter: shareImporter,
+                                     configImporter: configImporter,
+                                     store: store)
             },
-            revealIfHidden: { [weak self] in
-                self?.menuBarWindow.revealIfHidden()
+            revealIfHidden: { [weak self] mode in
+                self?.menuBarWindow.revealIfHidden(mode)
             },
             restoreMainWindow: { [weak self] in
                 self?.menuBarWindow.restoreMainWindow() ?? false
@@ -3000,7 +3001,6 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
                               shareImporter.objectWillChange.eraseToAnyPublisher(),
                               configImporter.objectWillChange.eraseToAnyPublisher(),
                               store.objectWillChange.eraseToAnyPublisher(),
-                              updater.objectWillChange.eraseToAnyPublisher(),
                               liveAISettings.$transcribeWhileRecording.map { _ in () }.eraseToAnyPublisher(),
                               liveAISettings.$forceLiveAIOnLowEndHardware.map { _ in () }.eraseToAnyPublisher(),
                               Self.menuBarTranscriptionChanges(transcription)
@@ -3049,27 +3049,49 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// Existing blocking UI in ContentView. The leaf observes this set and
     /// reveals the resident window when one appears while it is hidden,
     /// leaving the original alerts/sheets/errors untouched.
-    static func hasBlockingUIState(actions: QuickActionsController,
-                                   transcription: TranscriptionService,
-                                   postRecording: PostRecordingCoordinator,
-                                   shareImporter: RecordingShareImporter,
-                                   configImporter: MilaConfigImporter,
-                                   store: RecordingStore,
-                                   updater: UpdaterViewModel) -> Bool {
-        transcription.lastError != nil
-            || actions.microphonePermissionMissing
+    ///
+    /// Split by what raised it, because that decides whether the reveal may
+    /// take focus (`MenuBarPolicy.reveal(from:to:userIsActing:)`).
+    /// `transcription.lastError` is a background alert: a failed remote
+    /// server check seconds after Start, or "Live transcription failed",
+    /// sets it mid-recording with no user action, typically while the user
+    /// is in a call, so it shows the window without activating Mila. One
+    /// raised while a menu Start or Stop is still in flight (a refused
+    /// Start) counts as the user's and takes focus. Everything else here
+    /// follows something the user just did and keeps the activating reveal.
+    ///
+    /// Only UI that waits for the user belongs here. `postRecording`'s
+    /// activity banner is left out even when it is an error: `postStatus`
+    /// clears it after 5 s, so revealing a hidden window for it stole focus
+    /// for a toast that was gone by the time anyone looked. And because the
+    /// reveal fires on the set's false→true edge, a banner already up hid
+    /// the edge of a real prompt appearing behind it.
+    ///
+    /// Nor does the What's New sheet (`UpdaterViewModel.availableUpdate`):
+    /// Sparkle's scheduled background check sets it with no user action, so
+    /// revealing for it pulled the window forward and took keyboard focus in
+    /// the middle of whatever the user was doing (a call, typically). The
+    /// value stays set until the user answers the sheet, so nothing is lost
+    /// by waiting for them to open the window.
+    static func blockingUIState(actions: QuickActionsController,
+                                transcription: TranscriptionService,
+                                postRecording: PostRecordingCoordinator,
+                                shareImporter: RecordingShareImporter,
+                                configImporter: MilaConfigImporter,
+                                store: RecordingStore) -> MenuBarBlockingState {
+        let userPrompt = actions.microphonePermissionMissing
             || actions.screenRecordingPermissionMissing
             || actions.sleepInterruption != nil
             || actions.noSoundWarningShown
             || postRecording.pending != nil
-            || (postRecording.activityIsError && postRecording.activityStatus != nil)
             || configImporter.pending != nil
             || configImporter.errorMessage != nil
             || shareImporter.pending != nil
             || shareImporter.errorMessage != nil
             || store.trimNotice != nil
             || actions.isAppPickerShown
-            || updater.availableUpdate != nil
+        return MenuBarBlockingState(userPrompt: userPrompt,
+                                    backgroundAlert: transcription.lastError != nil)
     }
 
     /// Subscribe to the events that affect a live recording:
