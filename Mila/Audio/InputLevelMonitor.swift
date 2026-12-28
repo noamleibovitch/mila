@@ -18,6 +18,8 @@ import Combine
 ///     `restart()`; switching the device on a running engine is fragile.
 @MainActor
 final class InputLevelMonitor: ObservableObject {
+    private let allowsCapture: Bool
+
     /// The level itself lives on its own `ObservableObject` — see
     /// `RecordingMeters` for the reasoning. This monitor is a `@StateObject`
     /// on `MilaApp`, and the tap publishes ~47 times a second while the
@@ -47,8 +49,12 @@ final class InputLevelMonitor: ObservableObject {
     /// engine if anything bumped it since.
     private var generation = 0
 
+    init(allowsCapture: Bool = true) {
+        self.allowsCapture = allowsCapture
+    }
+
     func start() async {
-        guard !isRunning, engine == nil else { return }
+        guard allowsCapture, !isRunning, engine == nil else { return }
         // Supersede any in-flight bring-up: if two starts race, the later
         // one wins and the earlier tears its engine down on arrival.
         generation += 1

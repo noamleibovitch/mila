@@ -162,8 +162,6 @@ final class AutoSaveRecordingUITests: XCTestCase {
             predicate: NSPredicate(format: "exists == false"), object: settings)
         XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed,
                        "Settings must close before reaching the recording controls")
-        // Bring the running test host forward before driving its main window.
-        application.activate()
     }
 
     private func assertToggle(_ toggle: XCUIElement, isOn: Bool) {
@@ -191,8 +189,7 @@ final class AutoSaveRecordingUITests: XCTestCase {
         let reachable = XCTNSPredicateExpectation(
             predicate: NSPredicate { _, _ in stop.isHittable && stop.isEnabled }, object: stop)
         XCTAssertEqual(XCTWaiter.wait(for: [reachable], timeout: 10), .completed,
-                       "Stop must remain reachable while the existing fixture pump runs "
-                       + "(app: \(application.state), hit test: \(stop.isHittable), enabled: \(stop.isEnabled))")
+                       "Stop must remain reachable while the existing fixture pump runs")
         stop.click()
         return anchor
     }

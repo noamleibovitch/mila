@@ -505,7 +505,12 @@ struct MilaApp: App {
         let session = RecordingSession()
         let langSettings = RecordingLanguageSettings(managed: managedSettings)
         let audioSettings = AudioInputSettings()
-        let inputMonitor = InputLevelMonitor()
+        // The WAV fixture opens Audio Settings to change the auto-save
+        // preference. Its level meter must never open a real microphone.
+        let usesIsolatedAudioFixture = fixtureDefaults != nil
+            && CommandLine.arguments.contains("--uitests")
+            && CommandLine.arguments.contains("--ui-test-clean-store")
+        let inputMonitor = InputLevelMonitor(allowsCapture: !usesIsolatedAudioFixture)
         inputMonitor.preferredUID = audioSettings.preferredUID
         let llm = LLMSettings()
         // Calendar match (off by default). Constructing this reads no
