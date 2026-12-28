@@ -3288,6 +3288,14 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     #if DEBUG
+    private static let usePrimaryDisplayForUITest: Bool = {
+        let arguments = CommandLine.arguments
+        return arguments.contains("--uitests")
+            && arguments.contains("--ui-test-clean-store")
+            && arguments.contains("--ui-test-primary-display")
+            && MilaApp.validatedUITestCleanRoot() != nil
+    }()
+
     private var folderQuitEvents: [String] = []
 
     fileprivate func traceFolderQuit(_ event: String) {
@@ -3706,6 +3714,18 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     /// macOS version + SwiftUI version, either or both can produce the
     /// line. Setting both is harmless and covers everything.
     private func applyChrome(to window: NSWindow) {
+        #if DEBUG
+        // Keep the isolated app and Settings windows on the display that
+        // XCTest captures. Their sheets follow them onto that display.
+        if Self.usePrimaryDisplayForUITest, window.isVisible,
+           window.styleMask.contains(.titled), window.sheetParent == nil,
+           !(window is NSPanel),
+           let primary = NSScreen.screens.first, window.screen?.frame != primary.frame {
+            let visible = primary.visibleFrame
+            window.setFrameOrigin(NSPoint(x: max(visible.minX, visible.midX - window.frame.width / 2),
+                                          y: max(visible.minY, visible.midY - window.frame.height / 2)))
+        }
+        #endif
         if Self.isChromeExempt(identifier: window.identifier?.rawValue,
                                isPanel: window is NSPanel) {
             return

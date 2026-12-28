@@ -72,6 +72,7 @@ final class RecordingLocationChangeUITests: XCTestCase {
         app.launchArguments = [
             "--uitests",
             "--ui-test-clean-store",
+            "--ui-test-primary-display",
             "--ui-test-seed-recording",
             "--ui-test-storage-suite=\(suiteID.uuidString)"
         ] + extraArguments

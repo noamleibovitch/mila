@@ -40,6 +40,7 @@ final class RecordingInputUITests: XCTestCase {
         app.launchArguments = [
             "--uitests",
             "--ui-test-clean-store",
+            "--ui-test-primary-display",
             "--ui-test-storage-suite=\(suiteID.uuidString)",
             "--ui-test-recording-inputs=\(scenario)"
         ] + extraArguments
