@@ -215,21 +215,32 @@ final class RecordWhileDrainingTests: XCTestCase {
         defer { window.cancel() }
 
         let url1 = try freshWAV("First")
+        let url2 = try freshWAV("Second")
         await controller.startFakeRecordingForTesting(outputURL: url1)
         transcriber.start(language: "en")
-        await stub.setDefaultDelay(1.0)
+        await stub.closeTranscribeGate()
         transcriber.ingest(ArraySlice(Array(repeating: Float(0.3), count: 32_000)))
         let stop1 = Task { await controller.stopRecording() }
-        let draining = await waitUntil {
-            controller.activeJob == .none && controller.isFinalizingRecording
+        // Let the simulated window consume the handoff before accepting a
+        // new start. A delayed handoff must yield to a newer recording.
+        let firstOpenedWhileDraining = await waitUntil {
+            controller.activeJob == .none && controller.isFinalizingRecording && opened.count == 1
         }
-        XCTAssertTrue(draining, "precondition: the first recording is still finishing")
+        guard firstOpenedWhileDraining else {
+            await stub.openTranscribeGate()
+            await stop1.value
+            return XCTFail("the first recording must open while its drain is held")
+        }
 
-        let url2 = try freshWAV("Second")
         await controller.startFakeRecordingForTesting(outputURL: url2)
-        await controller.stopRecording()
+        let stop2 = Task { await controller.stopRecording() }
+        let secondOpenedWhileDraining = await waitUntil {
+            controller.isFinalizingRecording && opened.count == 2
+        }
+        await stub.openTranscribeGate()
+        await stop2.value
         await stop1.value
-        await stub.setDefaultDelay(0)
+        XCTAssertTrue(secondOpenedWhileDraining, "the second recording must open before the first drain finishes")
         await controller.awaitFinalizeTails()
         await service.waitForIdle()
 
