@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import SwiftUI
 import Combine
 import AVFoundation
 import OSLog
@@ -115,6 +116,28 @@ final class DictationController: ObservableObject {
     /// mode and on the remote backend (see
     /// `TranscriptionService.beginLocalModelHold`).
     private var modelHold: TranscriptionService.LocalModelHold?
+    private let libraryLedger = RecordingLibraryWorkLedger(
+        owner: "Dictation", reason: "A dictation is still running, transcribing or saving.")
+    private var libraryOperationTicket: RecordingLibraryWorkLedger.Ticket?
+
+    var libraryWorkState: RecordingLibraryWorkState {
+        if isStarting || isTearingDown || state != .idle || libraryOperationTicket != nil {
+            return .busy("Dictation", "Finish dictation before changing folders.",
+                         generation: libraryLedger.generation)
+        }
+        return .idle("Dictation", generation: libraryLedger.generation)
+    }
+
+    private func beginLibraryOperation() {
+        if libraryOperationTicket == nil { libraryOperationTicket = libraryLedger.begin() }
+    }
+
+    private func finishLibraryOperation() {
+        if let ticket = libraryOperationTicket {
+            libraryLedger.finish(ticket)
+            libraryOperationTicket = nil
+        }
+    }
 
     /// Live transcriber used to surface partial transcripts in the
     /// dictation overlay AND to remove the post-release transcription
@@ -509,6 +532,22 @@ final class DictationController: ObservableObject {
         DictationOverlayWindow.shared.hide()
         state = .idle
         level = 0
+        finishLibraryOperation()
+    }
+
+    // MARK: - Test seam
+
+    /// Test seam: enter the exact state a real dictation press reaches after
+    /// capture comes up — `.recording` with the samples the stop path would
+    /// capture — without a microphone. The real `toggle` → `stopAndTranscribe`
+    /// → transcription → `persistDictation` path runs unchanged, including
+    /// the library ticket `stopAndTranscribe` admits before its first await
+    /// and retires only after persistence has landed.
+    func startFakeDictationForTesting(action: HotkeyAction, samples: [Float]) {
+        guard state == .idle, !isStarting else { return }
+        self.samples = samples
+        lastLanguage = action.languageCode
+        state = .recording(action)
     }
 
     /// The live transcriber only feeds the overlay's partial text. Every
@@ -598,9 +637,18 @@ final class DictationController: ObservableObject {
         // as well, so every check below reads this start's token.
         let cancellation = CaptureStartCancellation()
         startCancellation = cancellation
+        beginLibraryOperation()
         defer {
             isStarting = false
             startCancellation = nil
+            if case .recording = state {} else { finishLibraryOperation() }
+        }
+        if store.isChangingRecordingsLocation {
+            NSSound.beep()
+            transcription.lastError = "Finish changing the recordings folder before recording. Cancel to record first."
+            AccessibilityNotification.Announcement(
+                "Finish changing the recordings folder before recording. Cancel to record first.").post()
+            return
         }
 
         // Storage cap: a full library blocks new dictation clips too
@@ -757,6 +805,8 @@ final class DictationController: ObservableObject {
     }
 
     private func stopAndTranscribe(action: HotkeyAction) async {
+        beginLibraryOperation()
+        defer { finishLibraryOperation() }
         // Mark the stop and take this dictation's model hold BEFORE the first
         // await. The state reads `.recording` until the recorder has torn
         // down, and `isStopping` is what turns a double-tap in that window
@@ -802,7 +852,7 @@ final class DictationController: ObservableObject {
                 } else {
                     dictationLog.log("dictation stop resumed after Mila began quitting: saving the clip without a final pass")
                 }
-                await persistDictation(samples: captured, text: "", action: action)
+                persistDictation(samples: captured, text: "", action: action)
             }
             return
         }
@@ -864,7 +914,7 @@ final class DictationController: ObservableObject {
             dictationLog.log("dictation finished after a sleep, screen lock or quit: not pasted")
         }
 
-        await persistDictation(samples: captured, text: text, action: action)
+        persistDictation(samples: captured, text: text, action: action)
     }
 
     // MARK: - Persistence
@@ -872,7 +922,7 @@ final class DictationController: ObservableObject {
     /// Save the dictation as a Recording so it shows up under History → Dictations.
     private func persistDictation(samples: [Float],
                                   text: String,
-                                  action: HotkeyAction) async {
+                                  action: HotkeyAction) {
         guard !samples.isEmpty else { return }
         let url = store.freshAudioURL(suggestedName: "Dictation")
         do {

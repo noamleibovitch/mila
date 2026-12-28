@@ -330,6 +330,9 @@ struct MilaApp: App {
 
     @StateObject private var store: RecordingStore
     @StateObject private var storageSettings: RecordingStorageSettings
+    @StateObject private var libraryReadiness: RecordingLibraryReadiness
+    @StateObject private var recordingLocation: RecordingLocationCoordinator
+    @StateObject private var startupRecoveryWork: StartupRecoveryWork
     @StateObject private var modelManager: ModelManager
     @StateObject private var transcription: TranscriptionService
     @StateObject private var dictation: DictationController
@@ -419,6 +422,17 @@ struct MilaApp: App {
         return UserDefaults(suiteName: "Mila.AutoSaveUITests.\(id.uuidString)")!
     }
 
+    /// Settings location UI tests use their own UUID-owned defaults suite so
+    /// a bookmark never lands in the user's standard domain.
+    static func storageUITestDefaults(arguments: [String] = CommandLine.arguments) -> UserDefaults? {
+        guard arguments.contains("--uitests"),
+              arguments.contains("--ui-test-clean-store"),
+              let arg = arguments.first(where: { $0.hasPrefix("--ui-test-storage-suite=") }) else { return nil }
+        let raw = String(arg.dropFirst("--ui-test-storage-suite=".count))
+        guard let id = UUID(uuidString: raw) else { return nil }
+        return UserDefaults(suiteName: "Mila.StorageUITests.\(id.uuidString)")
+    }
+
     /// Seed the synthetic batch fixture INSIDE the target's preference home.
     /// All three test flags plus a UUID-owned suite are required; a normal
     /// launch never enters this path or changes the user's preferences.
@@ -434,6 +448,87 @@ struct MilaApp: App {
         return defaults
     }
 
+#if DEBUG
+    /// The one bounded native-fixture scenario for the live recording input
+    /// controls. It requires the normal `--uitests` clean-store isolation, a
+    /// UUID-owned storage suite, the explicit scenario flag and the validated
+    /// `Mila-UITest-<UUID>` 0700 root. Any missing/partial flag returns nil so
+    /// production and unrelated UI tests take the unchanged path.
+    @MainActor
+    static func recordingInputsUITestScenario(arguments: [String] = CommandLine.arguments) -> RecordingInputUITestHarness.Scenario? {
+        guard arguments.contains("--uitests"),
+              arguments.contains("--ui-test-clean-store"),
+              storageUITestDefaults(arguments: arguments) != nil,
+              let arg = arguments.first(where: {
+                  $0.hasPrefix(RecordingInputUITestHarness.launchArgumentPrefix)
+              }),
+              let scenario = RecordingInputUITestHarness.Scenario(
+                  rawValue: String(arg.dropFirst(RecordingInputUITestHarness.launchArgumentPrefix.count))),
+              validatedUITestCleanRoot() != nil else {
+            return nil
+        }
+        return scenario
+    }
+
+    /// The UUID-owned suite this fixture keeps every settings write in. Only
+    /// the complete validated scenario above qualifies.
+    @MainActor
+    static func recordingInputsUITestDefaults(arguments: [String] = CommandLine.arguments) -> UserDefaults? {
+        guard recordingInputsUITestScenario(arguments: arguments) != nil else { return nil }
+        return storageUITestDefaults(arguments: arguments)
+    }
+
+    /// Deterministic, UI-test-only folder scenarios. Each requires the normal
+    /// `--uitests` clean-store isolation plus a validated UUID-owned storage
+    /// suite; a production launch, or any missing flag, takes the unchanged
+    /// default path with no extra suspension or injected capacity.
+    enum FolderUITestScenario: String {
+        case insufficientSpace = "insufficient-space"
+        case busy = "busy"
+        case slowCheck = "slow-check"
+        case slowCopy = "slow-copy"
+        case slowCopySleep = "slow-copy-sleep"
+        case permissionDenied = "permission-denied"
+        case largeType = "large-type"
+        case mcpPointerFailureEnabled = "mcp-pointer-failure-enabled"
+        case mcpPointerFailureDisabled = "mcp-pointer-failure-disabled"
+    }
+
+    /// The one already-validated UUID-owned clean root, or nil. Shared by the
+    /// scenario gate and the interrupted-copy harness so both name the exact
+    /// same canonical `Mila-UITest-<UUID>` root (same uid, exact 0700).
+    static func validatedUITestCleanRoot() -> URL? {
+        guard let raw = ProcessInfo.processInfo.environment["MILA_UI_TEST_CLEAN_ROOT"] else { return nil }
+        let candidate = URL(fileURLWithPath: raw).standardizedFileURL
+        return RecordingStore.isValidUITestRoot(candidate) ? candidate : nil
+    }
+
+    static func folderUITestScenario(arguments: [String] = CommandLine.arguments) -> FolderUITestScenario? {
+        guard arguments.contains("--uitests"),
+              arguments.contains("--ui-test-clean-store"),
+              storageUITestDefaults(arguments: arguments) != nil,
+              let arg = arguments.first(where: { $0.hasPrefix("--ui-test-folder-scenario=") }),
+              let scenario = FolderUITestScenario(rawValue: String(arg.dropFirst("--ui-test-folder-scenario=".count))) else {
+            return nil
+        }
+        let requiresValidatedRoot: Bool = scenario == .slowCopy
+            || scenario == .slowCopySleep
+            || scenario == .permissionDenied
+            || scenario == .largeType
+            || scenario == .mcpPointerFailureEnabled
+            || scenario == .mcpPointerFailureDisabled
+        if requiresValidatedRoot {
+            // These fixtures write only inside the validated root; they must
+            // never activate outside a seeded, validated clean root.
+            guard arguments.contains("--ui-test-seed-recording"),
+                  Self.validatedUITestCleanRoot() != nil else {
+                return nil
+            }
+        }
+        return scenario
+    }
+#endif
+
     init() {
         // RecordingStore's no-arg init handles the legacy migration and
         // opens at the default Application Support location. The
@@ -441,12 +536,30 @@ struct MilaApp: App {
         // resolution; we apply any user override by calling
         // `relocateRecordings(to:)` once both are constructed.
         let store = RecordingStore()
+        let startupWork = StartupRecoveryWork()
+        startupWork.begin()
         // The auto-save end-to-end check needs its preference to persist
         // across a relaunch without ever touching the user's real defaults.
         // `--ui-test-auto-save-suite=<UUID>` redirects just this object at a
         // test-owned suite; anything malformed — or the flag absent — keeps
         // normal production behaviour (`.standard`).
-        let fixtureDefaults = Self.prepareBatchUITestDefaults() ?? Self.autoSaveUITestDefaults()
+        let fixtureDefaults = Self.prepareBatchUITestDefaults()
+            ?? Self.storageUITestDefaults()
+            ?? Self.autoSaveUITestDefaults()
+#if DEBUG
+        // Live recording-input native fixture: keep every setting it can
+        // influence inside the same UUID-owned suite, and seed live
+        // transcription, diarization, meetings, LLM and remote transcription
+        // off before those objects are constructed.
+        let recordingInputsDefaults = Self.recordingInputsUITestDefaults()
+        if let recordingInputsDefaults,
+           let scenario = Self.recordingInputsUITestScenario() {
+            RecordingInputUITestHarness.prepareIsolatedDefaults(recordingInputsDefaults,
+                                                                scenario: scenario)
+        }
+#else
+        let recordingInputsDefaults: UserDefaults? = nil
+#endif
         let storage = RecordingStorageSettings(defaults: fixtureDefaults ?? .standard)
         if let custom = storage.customDirectory {
             store.relocateRecordings(to: custom)
@@ -484,12 +597,14 @@ struct MilaApp: App {
         // `.milaconfig` field. Precedence: managed > `.milaconfig` > the
         // user's own choice. See `ManagedSettings` and docs/mdm.md (#360).
         let managedSettings = ManagedSettings.loadFromSystem()
-        let diarSettings = DiarizationSettings(defaultEnabledIfUnset: false,
+        let diarSettings = DiarizationSettings(defaults: recordingInputsDefaults ?? .standard,
+                                               defaultEnabledIfUnset: false,
                                                managed: managedSettings)
         // Remote transcription backend (opt-in, off by default). Constructed
         // here so the same instance backs both the Settings UI and the
         // transcription router.
-        let remoteSettings = RemoteTranscriptionSettings(managed: managedSettings)
+        let remoteSettings = RemoteTranscriptionSettings(defaults: recordingInputsDefaults ?? .standard,
+                                                         managed: managedSettings)
         // Cutting batch transcription at its silences (#465). Off until the
         // user turns it on; the batch pass gets its own detector instance.
         let speechChunking = SpeechChunkingSettings()
@@ -503,7 +618,8 @@ struct MilaApp: App {
                                                .flatMap { try? SileroVAD(modelPath: $0) }
                                        })
         let session = RecordingSession()
-        let langSettings = RecordingLanguageSettings(managed: managedSettings)
+        let langSettings = RecordingLanguageSettings(defaults: recordingInputsDefaults ?? .standard,
+                                                     managed: managedSettings)
         let audioSettings = AudioInputSettings()
         // The WAV fixture opens Audio Settings to change the auto-save
         // preference. Its level meter must never open a real microphone.
@@ -512,7 +628,7 @@ struct MilaApp: App {
             && CommandLine.arguments.contains("--ui-test-clean-store")
         let inputMonitor = InputLevelMonitor(allowsCapture: !usesIsolatedAudioFixture)
         inputMonitor.preferredUID = audioSettings.preferredUID
-        let llm = LLMSettings()
+        let llm = LLMSettings(defaults: recordingInputsDefaults ?? .standard)
         // Calendar match (off by default). Constructing this reads no
         // calendar and raises no prompt: the EventKit store is created on
         // first use, and access is requested only from the Settings toggle.
@@ -523,7 +639,8 @@ struct MilaApp: App {
                                              store: store,
                                              transcription: svc,
                                              languageSettings: langSettings,
-                                             postRecording: coordinator)
+                                             postRecording: coordinator,
+                                             defaults: recordingInputsDefaults ?? .standard)
         let hotkeys = HotkeySettings()
         // UI-test bypass for the hardware gate: hosted macos-26 runners
         // sometimes report as MacBook Air via `hw.model`, which trips
@@ -559,7 +676,7 @@ struct MilaApp: App {
         // The validated fixture suite supplies typed preferences. Launch
         // arguments are strings, so `object(forKey:) as? Bool` would ignore
         // an argument-domain "NO" and silently default live transcription ON.
-        let liveAI = LiveAISettings(defaults: fixtureDefaults ?? .standard,
+        let liveAI = LiveAISettings(defaults: recordingInputsDefaults ?? fixtureDefaults ?? .standard,
                                     capabilities: liveAICapabilities, managed: managedSettings)
         let liveTrans = LiveTranscriber(transcription: svc)
         // Dictation gets its OWN LiveTranscriber instance so triggering
@@ -673,9 +790,36 @@ struct MilaApp: App {
         // the gate — a fail-open in the one place that must not have one.
         // There is no cycle: the store's callback below holds `mcpAccess`
         // weakly, and both objects are `@StateObject`-lived anyway.
+#if DEBUG
+        let folderScenario = Self.folderUITestScenario()
+        let mcpAccess: MCPAccessSettings
+        if folderScenario == .mcpPointerFailureEnabled || folderScenario == .mcpPointerFailureDisabled {
+            // These two scenarios deliberately make the real pointer write
+            // fail, which flips discoverability and rewrites the MCP gate. Keep
+            // that gate and its defaults inside the validated test root so the
+            // run never touches the user's MCP consent or gate file.
+            if let cleanRoot = Self.validatedUITestCleanRoot(),
+               let fixtureDefaults = Self.storageUITestDefaults() {
+                mcpAccess = MCPAccessSettings(defaults: fixtureDefaults,
+                                              root: cleanRoot,
+                                              storeIsDiscoverable: {
+                    store.storeLocationIsDiscoverable
+                })
+            } else {
+                mcpAccess = MCPAccessSettings(storeIsDiscoverable: {
+                    store.storeLocationIsDiscoverable
+                })
+            }
+        } else {
+            mcpAccess = MCPAccessSettings(storeIsDiscoverable: {
+                store.storeLocationIsDiscoverable
+            })
+        }
+#else
         let mcpAccess = MCPAccessSettings(storeIsDiscoverable: {
             store.storeLocationIsDiscoverable
         })
+#endif
         // A mid-session relocation can flip discoverability either way, and
         // the helper's gate must follow immediately rather than at the next
         // launch. The store only calls this when the verdict actually
@@ -936,6 +1080,7 @@ struct MilaApp: App {
         let existingCallback = svc.onTranscriptionCompleted
         let voiceMatchWait: TimeInterval = 60
         svc.onTranscriptionCompleted = { [offlineEmbedder, weak store, weak sidecarWriter, weak nameSuggester, weak coordinator] rec, wasRetranscription in
+            guard let store, let ticket = store.beginLibraryWork() else { return }
             // The batch transcript is final. Complete a deferred live sidecar
             // handoff now, while the matching snapshot may still be on disk.
             sidecarWriter?.attachHandoff(forRecording: rec.id)
@@ -943,15 +1088,18 @@ struct MilaApp: App {
             // Let recognition write any names before the summary reads the
             // transcript. Other recordings can finish while this task waits.
             Task { @MainActor in
+                defer { store.finishLibraryWork(ticket) }
                 let recordingID = rec.id
                 _ = await BoundedWait.result(within: voiceMatchWait) {
                     await offlineEmbedder.awaitMatch(for: recordingID)
                 }
+                guard store.admitLibraryInput(ticket.context) else { return }
                 if let coordinator {
                     await nameSuggester?.suggestFromCalendar(recordingID: rec.id, coordinator: coordinator,
                                                              refreshMatch: wasRetranscription)
                 }
-                guard let settled = store?.recordings.first(where: { $0.id == rec.id }),
+                guard store.admitLibraryInput(ticket.context),
+                      let settled = store.recordings.first(where: { $0.id == rec.id }),
                       settled.status == .completed, !settled.isTrashed else { return }
                 existingCallback?(settled, wasRetranscription)
             }
@@ -1013,7 +1161,7 @@ struct MilaApp: App {
             }
         }
         #endif
-        let meetingSettings = MeetingDetectionSettings(defaults: meetingDefaults,
+        let meetingSettings = MeetingDetectionSettings(defaults: recordingInputsDefaults ?? meetingDefaults,
                                                         managed: meetingManagedSettings)
         let detector = MeetingDetector()
         var meetingActions: any MeetingRecordingActions = actions
@@ -1096,7 +1244,7 @@ struct MilaApp: App {
         // default-off; the importer wires up its FSEvents watcher + initial
         // backfill from its `start()` launch task (below), so constructing
         // it here is cheap (no DB / filesystem work in init).
-        let vmSettings = VoiceMemosSettings()
+        let vmSettings = VoiceMemosSettings(defaults: recordingInputsDefaults ?? .standard)
         let vmImporter = VoiceMemosImporter(store: store,
                                             transcription: svc,
                                             settings: vmSettings,
@@ -1130,6 +1278,157 @@ struct MilaApp: App {
         appDelegate.dictation = dictationController
         appDelegate.modelManager = mgr
         appDelegate.actions = actions
+
+#if DEBUG
+        // Bounded native fixture: start the app's real fake-recording start
+        // path (real controller bookkeeping and the real session buffer/WAV
+        // path) only when the complete isolated scenario is present. The
+        // harness feeds synthetic buffers; no hardware, TCC, ScreenCaptureKit
+        // stream, live model, LLM or remote backend is opened.
+        if let scenario = Self.recordingInputsUITestScenario(),
+           let cleanRoot = Self.validatedUITestCleanRoot() {
+            let harness = RecordingInputUITestHarness(scenario: scenario,
+                                                      root: cleanRoot,
+                                                      actions: actions,
+                                                      session: session,
+                                                      store: store)
+            harness.start()
+        }
+#endif
+
+#if DEBUG
+        let readiness: RecordingLibraryReadiness
+        if case .some(.busy) = folderScenario {
+            readiness = RecordingLibraryReadiness(providers: [{
+                RecordingLibraryWorkState.busy(
+                    "Synthetic UI busy fixture",
+                    "Synthetic busy state for native verification.",
+                    generation: 1)
+            }])
+        } else {
+            readiness = RecordingLibraryReadiness()
+        }
+#else
+        let readiness = RecordingLibraryReadiness()
+#endif
+        readiness.add { store.libraryMigrationWorkState }
+        readiness.add { actions.libraryWorkState }
+        readiness.add { dictationController.libraryWorkState }
+        readiness.add { svc.libraryWorkState }
+        readiness.add { summarizer.libraryWorkState }
+        readiness.add { nameSuggester.libraryWorkState }
+        readiness.add { coordinator.libraryWorkState }
+        readiness.add { postCommand.libraryWorkState }
+        readiness.add { vmImporter.libraryWorkState }
+        readiness.add { shareImporter.libraryWorkState }
+        readiness.add { offlineEmbedder.libraryWorkState }
+        readiness.add { startupWork.libraryWorkState }
+        let location: RecordingLocationCoordinator
+#if DEBUG
+        switch folderScenario {
+        case .some(.insufficientSpace):
+            location = RecordingLocationCoordinator(store: store,
+                                                    storage: storage,
+                                                    readiness: readiness,
+                                                    capacity: { _ in 1 })
+        case .some(.slowCheck):
+            location = RecordingLocationCoordinator(store: store,
+                                                    storage: storage,
+                                                    readiness: readiness,
+                                                    beforeInspection: { Thread.sleep(forTimeInterval: 12) })
+        case .some(.slowCopy), .some(.slowCopySleep):
+            // Debug-only held-worker seam: real bytes plus a file-signalled
+            // bounded gate on the detached copy worker so a native test can
+            // observe persistent progress and interrupt mid-copy. The gate
+            // names its release marker inside the already-validated clean
+            // root. The sleep scenario reuses this exact gate and starts the
+            // bounded synthetic will-sleep trigger below. Production passes
+            // no chunkWrite.
+            if let cleanRoot = Self.validatedUITestCleanRoot() {
+                let harness = RecordingLocationUITestHarness(releaseRoot: cleanRoot)
+                location = RecordingLocationCoordinator(store: store,
+                                                        storage: storage,
+                                                        readiness: readiness,
+                                                        chunkWrite: harness.chunkWrite)
+            } else {
+                location = RecordingLocationCoordinator(store: store,
+                                                        storage: storage,
+                                                        readiness: readiness)
+            }
+        case .some(.permissionDenied):
+            // Holds the detached inspection until the UI test has made its own
+            // UUID-owned destination unreadable, so the failure is a REAL
+            // inspection permission error, not a synthetic verdict. The gate
+            // names its release marker inside the already-validated clean root
+            // and is bounded to 30 s.
+            if let cleanRoot = Self.validatedUITestCleanRoot() {
+                location = RecordingLocationCoordinator(
+                    store: store,
+                    storage: storage,
+                    readiness: readiness,
+                    beforeInspection: {
+                        RecordingLocationInspectionUITestGate.waitForRelease(root: cleanRoot)
+                    })
+            } else {
+                location = RecordingLocationCoordinator(store: store,
+                                                        storage: storage,
+                                                        readiness: readiness)
+            }
+        case .some(.largeType):
+            location = RecordingLocationCoordinator(store: store,
+                                                    storage: storage,
+                                                    readiness: readiness)
+        case .some(.busy):
+            location = RecordingLocationCoordinator(store: store,
+                                                    storage: storage,
+                                                    readiness: readiness)
+        case .some(.mcpPointerFailureEnabled), .some(.mcpPointerFailureDisabled):
+            location = RecordingLocationCoordinator(store: store,
+                                                    storage: storage,
+                                                    readiness: readiness)
+        case .none:
+            location = RecordingLocationCoordinator(store: store,
+                                                    storage: storage,
+                                                    readiness: readiness)
+        }
+#else
+        location = RecordingLocationCoordinator(store: store,
+                                                storage: storage,
+                                                readiness: readiness)
+#endif
+        _libraryReadiness = StateObject(wrappedValue: readiness)
+        _recordingLocation = StateObject(wrappedValue: location)
+        _startupRecoveryWork = StateObject(wrappedValue: startupWork)
+        location.isMCPEnabled = { [weak mcpAccess] in mcpAccess?.enabled == true }
+#if DEBUG
+        switch folderScenario {
+        case .some(.mcpPointerFailureEnabled):
+            // Local coordinator seam only: report MCP as enabled so the real
+            // post-switch pointer-failure warning renders. This never enables
+            // the helper service or changes the user's MCP consent.
+            location.isMCPEnabled = { true }
+        case .some(.mcpPointerFailureDisabled):
+            location.isMCPEnabled = { false }
+        default:
+            break
+        }
+        if folderScenario == .slowCopySleep,
+           let cleanRoot = Self.validatedUITestCleanRoot() {
+            FolderSleepUITestTrigger.start(root: cleanRoot, location: location)
+        }
+#endif
+        store.onLibraryActivated = { [weak coordinator, weak postCommand, weak offlineEmbedder,
+                                     weak svc, weak shareImporter, weak actions,
+                                     weak summarizer, weak nameSuggester] in
+            coordinator?.resetLibraryContext()
+            postCommand?.resetLibraryContext()
+            offlineEmbedder?.resetLibraryContext()
+            svc?.resetLibraryContext()
+            shareImporter?.resetLibraryContext()
+            actions?.resetLibraryContext()
+            summarizer?.resetLibraryContext()
+            nameSuggester?.resetLibraryContext()
+        }
 
         // Seed the local-model retention BEFORE any `.task` can call
         // `prewarm`. Live transcription needs the weights warm; a batch-only
@@ -1209,6 +1508,8 @@ struct MilaApp: App {
             ContentView(windowController: appDelegate.menuBarWindow)
                 .environmentObject(store)
                 .environmentObject(storageSettings)
+                .environmentObject(libraryReadiness)
+                .environmentObject(recordingLocation)
                 .environmentObject(modelManager)
                 .environmentObject(transcription)
                 .environmentObject(dictation)
@@ -1343,7 +1644,7 @@ struct MilaApp: App {
                     Task { await actions.toggleVoiceMemo() }
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(actions.isStartingRecording)
+                .disabled(actions.isStartingRecording || store.isChangingRecordingsLocation)
                 Button("Open Audio File…") {
                     Task { await actions.openFiles() }
                 }
@@ -1359,9 +1660,11 @@ struct MilaApp: App {
                 Button("English Dictation (\(hotkeySettings.binding(for: .dictateEnglish).displayName))") {
                     Task { await dictation.toggle(action: .dictateEnglish) }
                 }
+                .disabled(store.isChangingRecordingsLocation)
                 Button("Hebrew Dictation (\(hotkeySettings.binding(for: .dictateHebrew).displayName))") {
                     Task { await dictation.toggle(action: .dictateHebrew) }
                 }
+                .disabled(store.isChangingRecordingsLocation)
             }
             // Surface the diagnostic-report action under Help so a user
             // with a bug to report can hand off a zip without us asking
@@ -1387,6 +1690,8 @@ struct MilaApp: App {
             SettingsView()
                 .environmentObject(store)
                 .environmentObject(storageSettings)
+                .environmentObject(libraryReadiness)
+                .environmentObject(recordingLocation)
                 .environmentObject(modelManager)
                 .environmentObject(hotkeySettings)
                 .environmentObject(transcription)
@@ -1500,6 +1805,10 @@ struct MilaApp: App {
         // wiring ran).
         appDelegate.configImporter = configImporter
         appDelegate.shareImporter = shareImporter
+        appDelegate.recordingLocation = recordingLocation
+        #if DEBUG
+        appDelegate.traceFolderQuit("wired")
+        #endif
         appDelegate.configureMenuBar(actions: actions,
                                      transcription: transcription,
                                      liveAISettings: liveAISettings,
@@ -1519,6 +1828,17 @@ struct MilaApp: App {
     /// `.task` so the work is tied to the app's lifetime rather than
     /// to any single view.
     private func startMeetingDetectionIfNeeded() {
+        #if DEBUG
+        // App-hosted unit tests share the runner's desktop session. They
+        // exercise their own detector/coordinator instances and must never
+        // discover or prompt for the user's real calls from App startup.
+        // XCUITest's app process does not load XCTestCase, so explicit
+        // meeting UI fixtures still start through the normal path below.
+        guard NSClassFromString("XCTestCase") == nil else {
+            print("Skipping ambient meeting detection in unit-test host")
+            return
+        }
+        #endif
         meetingPrompt.start()
         meetingPrompt.bindEnabledChanges()
         #if DEBUG
@@ -2537,6 +2857,8 @@ struct MilaApp: App {
     /// `.failed` in the list so empty orphans don't nag the user at
     /// launch.
     private func enqueueRecoveredRecordings() async {
+        startupRecoveryWork.begin()
+        defer { startupRecoveryWork.finish() }
         // 1. Resurrect stale mid-flight recordings. The current process
         //    hasn't started its worker loop yet, so anything still flagged
         //    `.running` (died mid-transcription) or `.pending` (queued but
@@ -2795,6 +3117,70 @@ struct MilaApp: App {
     }
 }
 
+#if DEBUG
+/// Deterministic, bounded synthetic sleep trigger for the folder-copy native
+/// proof only.
+///
+/// It is started exclusively by the DEBUG `slow-copy-sleep` scenario, which
+/// requires every UI-test isolation flag plus the validated
+/// `Mila-UITest-<UUID>` 0700 root. It polls ONE request marker the UI test
+/// writes inside that root after it has observed real, nonzero copy progress,
+/// then posts ONE `NSWorkspace.willSleepNotification` through
+/// `NSWorkspace.shared.notificationCenter` — the exact center the app's
+/// already-registered `MilaAppDelegate.handleWillSleep` observer listens on.
+/// It never calls `RecordingLocationCoordinator.cancel()` itself and never
+/// sleeps the OS, runs AppleScript or issues power commands.
+///
+/// After posting it waits, on the main actor, for the production observer's
+/// cancellation to move the coordinator to `.stopping`. Only then does it
+/// write the acknowledgement marker, whose text the UI test reads before it
+/// releases the held copy worker. A missed request or a handler that does not
+/// reach `.stopping` therefore degrades to a visible test failure instead of a
+/// silent hang. Nothing is read from or written to any path outside `root`,
+/// there is no mutable global state, and Release never compiles this type.
+enum FolderSleepUITestTrigger {
+    /// The UI test creates this after real copy progress is visible.
+    static let requestMarkerName = "Mila-UITest-copy-sleep-request"
+    /// The app creates this only after the notification post and the
+    /// production handler's cancellation were both observed.
+    static let acknowledgementMarkerName = "Mila-UITest-copy-sleep-ack"
+
+    static func start(root: URL,
+                      location: RecordingLocationCoordinator,
+                      timeout: TimeInterval = 90) {
+        let request = root.appendingPathComponent(requestMarkerName, isDirectory: false)
+        let acknowledgement = root.appendingPathComponent(acknowledgementMarkerName,
+                                                           isDirectory: false)
+        Task { @MainActor in
+            // Re-validate so this poll can never be pointed at a non-test path.
+            guard RecordingStore.isValidUITestRoot(root) else { return }
+            let deadline = Date().addingTimeInterval(max(0, timeout))
+            while !FileManager.default.fileExists(atPath: request.path) {
+                if Date() >= deadline { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            // The request exists, so a real copy is settling. Post once; the
+            // app's registered observer decides what to cancel.
+            NSWorkspace.shared.notificationCenter.post(
+                name: NSWorkspace.willSleepNotification,
+                object: nil)
+            // The observer enqueues its @MainActor cancellation as soon as the
+            // post returns. Yield to it (bounded) so the acknowledgement proves
+            // the production handler ran, not merely that a notification was
+            // posted.
+            let confirmationDeadline = Date().addingTimeInterval(5)
+            while location.phase != .stopping && Date() < confirmationDeadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            let trace = "posted NSWorkspace.willSleepNotification\n"
+                + "coordinator phase: \(location.phase)\n"
+            _ = FileManager.default.createFile(atPath: acknowledgement.path,
+                                               contents: Data(trace.utf8))
+        }
+    }
+}
+#endif
+
 /// Owns the graceful shutdown sequence.
 ///
 /// The on-disk crash reports (IvritWhisper-2026-05-08-*.ips) all show the
@@ -2814,6 +3200,7 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
     weak var configImporter: MilaConfigImporter?
     weak var shareImporter: RecordingShareImporter?
     weak var postCommand: PostRecordingCommandRunner?
+    weak var recordingLocation: RecordingLocationCoordinator?
 
     /// Resident window + menu-bar leaf. Both live for the app's lifetime with
     /// the delegate, not with a window/menu that can close. Neither is an
@@ -2903,11 +3290,60 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
         startScreenLockObserversIfNeeded()
     }
 
+    #if DEBUG
+    private var folderQuitEvents: [String] = []
+
+    fileprivate func traceFolderQuit(_ event: String) {
+        guard MilaApp.folderUITestScenario() == .slowCopy,
+              let root = MilaApp.validatedUITestCleanRoot(),
+              folderQuitEvents.count < 32 else { return }
+        folderQuitEvents.append(event)
+        // A bounded trace in the synthetic root, outside Recordings. App stdout
+        // is not exported by this native runner, so the UI test attaches it.
+        let data = Data(folderQuitEvents.joined(separator: "\n").utf8)
+        try? data.write(to: root.appendingPathComponent("Mila-UITest-quit-trace.txt"), options: .atomic)
+        print("FolderQuitDiagnostic: \(event)")
+    }
+    #endif
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        #if DEBUG
+        traceFolderQuit("entered coordinator=\(recordingLocation != nil) settling=\(recordingLocation?.isSettlingCopy ?? false) shutdown=\(didShutDown)")
+        #endif
         // Quit (Cmd+Q or the menu item) must never show the background
         // explanation or hide a window on the way out.
-        menuBarWindow.beginTermination()
         if didShutDown { return .terminateNow }
+        if let recordingLocation, recordingLocation.isSettlingCopy {
+            let alert = NSAlert()
+            alert.messageText = "Stop copying and quit?"
+            alert.informativeText = "Mila is still copying your recordings. Your original recordings are unchanged. Keep copying to finish the folder change, or stop and quit."
+            alert.addButton(withTitle: "Keep copying")
+            alert.addButton(withTitle: "Stop and quit")
+            #if DEBUG
+            traceFolderQuit("before-modal")
+            #endif
+            let response = alert.runModal()
+            #if DEBUG
+            traceFolderQuit("after-modal response=\(response.rawValue)")
+            #endif
+            switch response {
+            case .alertSecondButtonReturn:
+                menuBarWindow.beginTermination()
+                didShutDown = true
+                recordingLocation.cancel()
+                Task { @MainActor [weak self] in
+                    while recordingLocation.isSettlingCopy {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    await self?.gracefulShutdown()
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+                return .terminateLater
+            default:
+                return .terminateCancel
+            }
+        }
+        menuBarWindow.beginTermination()
         didShutDown = true
         Task { @MainActor [weak self] in
             await self?.gracefulShutdown()
@@ -3357,6 +3793,9 @@ final class MilaAppDelegate: NSObject, NSApplicationDelegate {
             } else if actions.isRecording {
                 print("Sleep guard: stopping recording before system sleeps")
                 await actions.stopBecauseOfSleep()
+            }
+            if let location = self.recordingLocation, location.isSettlingCopy {
+                location.cancel()
             }
         }
         await dictationTeardown?.value

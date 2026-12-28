@@ -130,6 +130,31 @@ final class RecordingLibraryWriterTests: XCTestCase {
         XCTAssertEqual(try titlesOnDisk(), ["a", "b"])
     }
 
+    func test_folder_switch_waits_for_queued_and_failed_index_writes() throws {
+        let probe = EncodeProbe()
+        let writer = RecordingLibraryWriter(encode: { try probe.encode($0) })
+        let store = RecordingStore(rootDirectory: root, writer: writer)
+        let recording = try XCTUnwrap(library("first").first)
+        store.add(recording)
+
+        store.rename(recording, to: "hold")
+        XCTAssertTrue(probe.waitUntilHeld())
+        XCTAssertFalse(store.libraryMigrationWorkState.isIdle)
+        probe.release()
+        writer.drain()
+        XCTAssertTrue(store.libraryMigrationWorkState.isIdle)
+
+        store.rename(recording, to: "fail")
+        writer.drain()
+        XCTAssertFalse(store.libraryMigrationWorkState.isIdle)
+        XCTAssertEqual(try titlesOnDisk(), ["hold"])
+
+        store.rename(recording, to: "saved")
+        writer.drain()
+        XCTAssertTrue(store.libraryMigrationWorkState.isIdle)
+        XCTAssertEqual(try titlesOnDisk(), ["saved"])
+    }
+
     /// The point of coalescing: mutations made while a write is running cost
     /// one more encode between them, of the newest state, not one each.
     func test_a_burst_behind_a_running_write_is_encoded_once_with_the_newest_state() throws {

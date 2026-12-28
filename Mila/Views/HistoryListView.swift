@@ -130,12 +130,16 @@ private struct RecordingListWithBulkActions<Content: View>: View {
 /// `bucketByDate` over the library (#408).
 private struct VisibleOrderReporter: ViewModifier {
     let order: [UUID]
+    let libraryContext: RecordingLibraryActivity.Context
 
     @EnvironmentObject private var multi: RecordingMultiSelection
 
     func body(content: Content) -> some View {
         content.onChange(of: order, initial: true) { _, order in
-            multi.setVisible(order)
+            multi.setVisible(order, in: libraryContext)
+        }
+        .onChange(of: libraryContext) { _, context in
+            multi.setVisible(order, in: context)
         }
     }
 }
@@ -145,7 +149,10 @@ struct BucketedRecordingsView: View {
     let search: String
     @Binding var selection: SidebarSelection?
 
+    @EnvironmentObject private var store: RecordingStore
+
     var body: some View {
+        let context = store.libraryActivity.context
         let filtered = filterRecordings(recordings, search: search)
         let buckets = bucketByDate(filtered)
         // Top-to-bottom order as shown, which is what ⇧-click ranges and
@@ -153,7 +160,7 @@ struct BucketedRecordingsView: View {
         let visibleOrder = buckets.flatMap { $0.items.map(\.id) }
 
         list(filtered: filtered, buckets: buckets)
-            .modifier(VisibleOrderReporter(order: visibleOrder))
+            .modifier(VisibleOrderReporter(order: visibleOrder, libraryContext: context))
     }
 
     @ViewBuilder
@@ -229,13 +236,15 @@ private struct HistoryRow: View {
     let recording: Recording
     @Binding var selection: SidebarSelection?
 
+    @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var multi: RecordingMultiSelection
 
     @State private var hovering = false
 
     var body: some View {
-        let isChecked = multi.contains(recording.id)
+        let context = store.libraryActivity.context
+        let isChecked = multi.libraryContext == context && multi.contains(recording.id)
         let isSelected: Bool = {
             if isChecked { return true }
             if case .recording(let id) = selection, id == recording.id { return true }
@@ -315,7 +324,7 @@ private struct HistoryRow: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .onTapGesture { tapped() }
+        .onTapGesture { tapped(in: context) }
         // Trashed rows can't be dragged into a folder — they're already in
         // the bin, restoring them via drag would be a UX surprise. Other
         // rows carry their id as a `RecordingDragPayload` so the sidebar
@@ -323,7 +332,9 @@ private struct HistoryRow: View {
         // checked rows carries the whole selection.
         .draggable(recording.isTrashed
                    ? RecordingDragPayload(id: UUID())   // unused — won't be matched
-                   : RecordingDragPayload(id: recording.id, ids: multi.dragIDs(for: recording.id)))
+                   : RecordingDragPayload(id: recording.id,
+                                          ids: multi.dragIDs(for: recording.id),
+                                          contextToken: store.libraryActivity.contextToken))
         .recordingContextMenu(recording: recording, selection: $selection)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(isChecked ? .isSelected : [])
@@ -333,7 +344,8 @@ private struct HistoryRow: View {
     /// Plain click opens the recording. ⌘-click toggles the row into the
     /// bulk selection and ⇧-click adds a range, both without leaving the
     /// list, as in Finder.
-    private func tapped() {
+    private func tapped(in context: RecordingLibraryActivity.Context) {
+        guard store.admitLibraryInput(context), multi.libraryContext == context else { return }
         let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) || flags.contains(.shift) {
             // A focused search field would otherwise take the Delete key
@@ -367,12 +379,14 @@ private struct HistoryRow: View {
 /// Permanently", there's no undo. Disabled while the trash is empty.
 struct EmptyTrashButton: View {
     @EnvironmentObject private var store: RecordingStore
-    @State private var confirming = false
+    @State private var confirmationContext: RecordingLibraryActivity.Context?
 
     var body: some View {
+        let context = store.libraryActivity.context
         let count = store.recordings(in: .recentlyDeleted).count
         Button(role: .destructive) {
-            confirming = true
+            guard store.admitLibraryInput(context) else { return }
+            confirmationContext = context
         } label: {
             Label("Empty Trash", systemImage: "trash.slash")
         }
@@ -381,10 +395,14 @@ struct EmptyTrashButton: View {
         .accessibilityIdentifier("trash.empty")
         .confirmationDialog(
             "Empty Trash?",
-            isPresented: $confirming,
+            isPresented: Binding(
+                get: { confirmationContext != nil },
+                set: { if !$0 { confirmationContext = nil } }
+            ),
             titleVisibility: .visible
         ) {
             Button("Delete \(count) Recording\(count == 1 ? "" : "s")", role: .destructive) {
+                guard let confirmationContext, store.admitLibraryInput(confirmationContext) else { return }
                 store.emptyTrash()
             }
             Button("Cancel", role: .cancel) { }

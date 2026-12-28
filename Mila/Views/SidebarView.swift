@@ -32,22 +32,46 @@ extension SidebarSelection {
 /// Wire payload for drag-and-drop of recordings from a list row onto a
 /// sidebar folder. Transferable-conforming so SwiftUI's `.draggable` /
 /// `.dropDestination` can carry it without manual NSItemProvider plumbing.
+///
+/// The context token is captured when the drag starts. A drop must refuse a
+/// payload whose token is missing (a payload written by an older build) or no
+/// longer current: the destination library may hold a different recording
+/// with the same UUID and file name.
 struct RecordingDragPayload: Codable, Transferable, Hashable {
     /// The row the drag started on.
     let id: UUID
-    /// Every recording the drag carries: the whole bulk selection when it
-    /// started on one of several checked rows, as in Finder
-    /// (`RecordingMultiSelection.dragIDs(for:)`), otherwise just `id`. The
-    /// drop targets act on all of them.
-    let ids: [UUID]
+    /// All checked recordings when this drag starts on one of them.
+    /// Older payloads without this field describe only the starting row.
+    private let draggedIDs: [UUID]?
+    var ids: [UUID] { draggedIDs ?? [id] }
+    let contextToken: RecordingLibraryActivity.ContextToken?
 
-    init(id: UUID, ids: [UUID]? = nil) {
+    init(id: UUID, ids: [UUID]? = nil, contextToken: RecordingLibraryActivity.ContextToken? = nil) {
         self.id = id
-        self.ids = ids ?? [id]
+        self.draggedIDs = ids
+        self.contextToken = contextToken
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, contextToken
+        case draggedIDs = "ids"
     }
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: .islandWhisperRecording)
+    }
+
+    /// Drop handlers must check the library before resolving any dragged IDs.
+    @MainActor
+    func recordingIDs(in store: RecordingStore) -> [UUID]? {
+        guard let contextToken, store.admitLibraryInput(contextToken) else { return nil }
+        return ids
+    }
+
+    @MainActor
+    func recording(in store: RecordingStore) -> Recording? {
+        guard recordingIDs(in: store) != nil else { return nil }
+        return store.recordings.first(where: { $0.id == id })
     }
 }
 
@@ -59,6 +83,7 @@ struct SidebarView: View {
     @Binding var selection: SidebarSelection?
     @EnvironmentObject private var store: RecordingStore
 
+    @State private var folderInputContext: RecordingLibraryActivity.Context?
     @State private var showingNewFolderSheet = false
     @State private var newFolderName = ""
     @State private var renameTarget: String?
@@ -75,6 +100,7 @@ struct SidebarView: View {
     private var allTranscriptionsExpanded = false
 
     var body: some View {
+        let context = store.libraryActivity.context
         List(selection: $selection) {
             Section {
                 Label("Home", systemImage: "house")
@@ -102,9 +128,8 @@ struct SidebarView: View {
                     expanded: $allTranscriptionsExpanded,
                     hasRecordings: !unfiled.isEmpty
                 ) { payload in
-                    if let ids = payload?.ids {
-                        store.assign(ids: Set(ids), toFolder: nil)
-                    }
+                    guard let ids = payload?.recordingIDs(in: store) else { return false }
+                    return store.assign(ids: Set(ids), toFolder: nil) > 0
                 }
 
                 if allTranscriptionsExpanded {
@@ -118,17 +143,19 @@ struct SidebarView: View {
                               systemImage: "folder",
                               selection: .folder(name),
                               identifier: "sidebar.folder.\(name)") { payload in
-                        if let ids = payload?.ids {
-                            store.assign(ids: Set(ids), toFolder: name)
-                        }
+                        guard let ids = payload?.recordingIDs(in: store) else { return false }
+                        return store.assign(ids: Set(ids), toFolder: name) > 0
                     }
                     .contextMenu {
                         Button("Rename Folder…") {
+                            guard store.admitLibraryInput(context) else { return }
+                            folderInputContext = context
                             renameDraft = name
                             renameError = nil
                             renameTarget = name
                         }
                         Button("Delete Folder", role: .destructive) {
+                            guard store.admitLibraryInput(context) else { return }
                             store.deleteFolder(name)
                             if case .folder(let sel) = selection, sel == name {
                                 selection = .defaultFolder
@@ -146,6 +173,8 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
                     .contentShape(Rectangle())
                     .onTapGesture {
+                        guard store.admitLibraryInput(context) else { return }
+                        folderInputContext = context
                         newFolderName = ""
                         showingNewFolderSheet = true
                     }
@@ -178,6 +207,10 @@ struct SidebarView: View {
                 confirmLabel: "Create",
                 name: $newFolderName,
                 onConfirm: {
+                    guard let folderInputContext, store.admitLibraryInput(folderInputContext) else {
+                        showingNewFolderSheet = false
+                        return
+                    }
                     if let created = store.createFolder(newFolderName) {
                         selection = .folder(created)
                     }
@@ -196,6 +229,10 @@ struct SidebarView: View {
                 name: $renameDraft,
                 errorText: $renameError,
                 onConfirm: {
+                    guard let folderInputContext, store.admitLibraryInput(folderInputContext) else {
+                        renameTarget = nil
+                        return
+                    }
                     // nil = rejected (name collides with an existing
                     // folder). Keep the sheet open with an inline error
                     // instead of silently closing as if it worked.
@@ -232,7 +269,7 @@ extension SidebarView {
                    systemImage: String,
                    selection: SidebarSelection,
                    identifier: String,
-                   onDrop: @escaping (RecordingDragPayload?) -> Void) -> some View {
+                   onDrop: @escaping (RecordingDragPayload?) -> Bool) -> some View {
         FolderRow(label: label,
                   systemImage: systemImage,
                   selection: selection,
@@ -255,7 +292,7 @@ private struct FolderRow: View {
     let systemImage: String
     let selection: SidebarSelection
     let identifier: String
-    let onDrop: (RecordingDragPayload?) -> Void
+    let onDrop: (RecordingDragPayload?) -> Bool
 
     @State private var isTargeted = false
 
@@ -267,8 +304,7 @@ private struct FolderRow: View {
         .contentShape(Rectangle())
         .dropDestination(for: RecordingDragPayload.self) { items, _ in
             guard let first = items.first else { return false }
-            onDrop(first)
-            return true
+            return onDrop(first)
         } isTargeted: { isTargeted = $0 }
         .tag(selection)
         .accessibilityIdentifier(identifier)
@@ -293,7 +329,7 @@ private struct AllTranscriptionsRow: View {
     /// When there are no unfiled recordings the triangle is hidden (but its
     /// space is kept) so the label stays aligned with the sibling folders.
     let hasRecordings: Bool
-    let onDrop: (RecordingDragPayload?) -> Void
+    let onDrop: (RecordingDragPayload?) -> Bool
 
     @State private var isTargeted = false
 
@@ -321,8 +357,7 @@ private struct AllTranscriptionsRow: View {
         .contentShape(Rectangle())
         .dropDestination(for: RecordingDragPayload.self) { items, _ in
             guard let first = items.first else { return false }
-            onDrop(first)
-            return true
+            return onDrop(first)
         } isTargeted: { isTargeted = $0 }
         .tag(SidebarSelection.defaultFolder)
         .accessibilityIdentifier("sidebar.folder.default")
@@ -348,6 +383,8 @@ private struct RecordingSubRow: View {
     let recording: Recording
     @Binding var selection: SidebarSelection?
 
+    @EnvironmentObject private var store: RecordingStore
+
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(recording.title)
@@ -364,7 +401,8 @@ private struct RecordingSubRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .tag(SidebarSelection.recording(recording.id))
-        .draggable(RecordingDragPayload(id: recording.id))
+        .draggable(RecordingDragPayload(id: recording.id,
+                                        contextToken: store.libraryActivity.contextToken))
         .recordingContextMenu(recording: recording, selection: $selection)
         .accessibilityIdentifier("sidebar.recording.\(recording.title)")
     }
@@ -512,7 +550,7 @@ private struct SidebarFooter: View {
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("sidebar.trash")
             .dropDestination(for: RecordingDragPayload.self) { items, _ in
-                store.softDelete(ids: Set(items.flatMap(\.ids))) > 0
+                store.softDelete(ids: Set(items.flatMap { $0.recordingIDs(in: store) ?? [] })) > 0
             } isTargeted: { trashTargeted = $0 }
         }
     }

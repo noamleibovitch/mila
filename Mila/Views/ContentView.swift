@@ -32,7 +32,7 @@ struct ContentView: View {
     @State private var openRecordingHasLineSelection = false
     /// The open recording the Delete key asked to move to the trash, waiting
     /// on the confirmation.
-    @State private var pendingTrashRecordingID: UUID?
+    @State private var pendingTrashRecording: (id: UUID, context: RecordingLibraryActivity.Context)?
     /// `search` after a short pause, handed to the recordings lists. Each
     /// list re-filters every transcript whenever its body runs, and a new
     /// query is one of the things that makes it run, so the query must not
@@ -124,7 +124,7 @@ struct ContentView: View {
     private var navigationWithAlerts: some View {
         recordingNavigation
         .environmentObject(multiSelection)
-        .background(RecordingListKeyMonitor(handler: handleListKey))
+        .background(recordingListKeyMonitor)
         // Leaving a list (or opening a recording from it) drops the bulk
         // selection, as switching folders does in Finder.
         .onChange(of: selection) { _, _ in multiSelection.clear() }
@@ -141,8 +141,8 @@ struct ContentView: View {
         .confirmationDialog(
             trashOpenRecordingTitle,
             isPresented: Binding(
-                get: { pendingTrashRecordingID != nil },
-                set: { if !$0 { pendingTrashRecordingID = nil } }
+                get: { pendingTrashRecording != nil },
+                set: { if !$0 { pendingTrashRecording = nil } }
             ),
             titleVisibility: .visible
         ) {
@@ -363,7 +363,16 @@ struct ContentView: View {
     /// Delete / ⌘⌫, ⌘A and Esc for the recordings lists and the open
     /// recording. Returns false for a key that does nothing here, so it
     /// reaches the rest of the app.
-    private func handleListKey(_ key: RecordingListKey) -> Bool {
+    private var recordingListKeyMonitor: some View {
+        let context = store.libraryActivity.context
+        return RecordingListKeyMonitor { key in
+            handleListKey(key, in: context)
+        }
+    }
+
+    private func handleListKey(_ key: RecordingListKey, in context: RecordingLibraryActivity.Context) -> Bool {
+        guard store.admitLibraryInput(context),
+              !isShowingRecordingList || multiSelection.libraryContext == context else { return false }
         switch key {
         case .selectAll:
             guard isShowingRecordingList, !multiSelection.visibleOrder.isEmpty else { return false }
@@ -374,21 +383,21 @@ struct ContentView: View {
             multiSelection.clear()
             return true
         case .delete:
-            return deleteFromKeyboard()
+            return deleteFromKeyboard(in: context)
         case .commandDelete:
             // The open recording uses Command-Delete to trim transcript lines.
-            return isShowingRecordingList && deleteFromKeyboard()
+            return isShowingRecordingList && deleteFromKeyboard(in: context)
         }
     }
 
     /// Checked rows in a list go to the trash (or, in the trash, ask to be
     /// deleted for good). With nothing checked, the open recording asks to do
     /// the same.
-    private func deleteFromKeyboard() -> Bool {
+    private func deleteFromKeyboard(in context: RecordingLibraryActivity.Context) -> Bool {
         if isShowingRecordingList {
             guard !multiSelection.isEmpty else { return false }
             if isViewingTrash {
-                multiSelection.requestPermanentDelete(multiSelection.ids)
+                multiSelection.requestPermanentDelete(multiSelection.ids, in: context)
             } else {
                 store.softDelete(ids: multiSelection.ids)
                 multiSelection.clear()
@@ -402,33 +411,36 @@ struct ContentView: View {
         // which a user who meant the lines could confirm by reflex.
         guard !openRecordingHasLineSelection else { return false }
         if rec.isTrashed {
-            multiSelection.requestPermanentDelete([id])
+            multiSelection.requestPermanentDelete([id], in: context)
         } else {
             // Unlike a checked row, an open recording was never picked for
             // deletion, so a stray keypress (a Backspace just after Return
             // committed a title edit) must not trash it on its own.
-            pendingTrashRecordingID = id
+            pendingTrashRecording = (id, context)
         }
         return true
     }
 
     private var trashOpenRecordingTitle: String {
-        let title = pendingTrashRecordingID
+        let title = pendingTrashRecording?.id
             .flatMap { id in store.recordings.first(where: { $0.id == id }) }?.title
         return title.map { "Move \u{201C}\($0)\u{201D} to Trash?" } ?? "Move this recording to Trash?"
     }
 
     private func confirmTrashOpenRecording() {
-        guard let id = pendingTrashRecordingID else { return }
-        pendingTrashRecordingID = nil
-        guard let rec = store.recordings.first(where: { $0.id == id }), !rec.isTrashed else { return }
+        guard let request = pendingTrashRecording else { return }
+        pendingTrashRecording = nil
+        guard store.admitLibraryInput(request.context),
+              let rec = store.recordings.first(where: { $0.id == request.id }), !rec.isTrashed else { return }
         store.softDelete(rec)
-        if selectedRecordingID == id {
+        if selectedRecordingID == rec.id {
             selection = .afterTrashing(rec, folders: store.folders)
         }
     }
 
-    private func confirmPermanentDelete(_ ids: Set<UUID>) {
+    private func confirmPermanentDelete(_ request: RecordingMultiSelection.PermanentDeleteRequest) {
+        guard store.admitLibraryInput(request.libraryContext) else { return }
+        let ids = request.ids
         // An open trashed recording that is about to vanish: land on the
         // trash list rather than the "Recording not found" placeholder.
         if let id = selectedRecordingID, ids.contains(id) {
@@ -558,13 +570,14 @@ struct ContentView: View {
             FolderListView(folderName: name, search: debouncedSearch, selection: $selection)
         case .recording(let id):
             if let rec = store.recordings.first(where: { $0.id == id }) {
-                // .id(rec.id) forces SwiftUI to discard and rebuild the view
-                // when the user navigates between recordings. Without it,
-                // @State like isEditingTitle / titleDraft survives, and the
-                // focus-loss commit on the next view would rename the new
-                // recording with the previous one's draft.
+                // The identity includes the library epoch as well as the row
+                // id: a different library can hold the same UUID (and file
+                // name), and cached player / title-edit state must never
+                // follow it across the switch.
                 RecordingDetailView(recording: rec)
-                    .id(rec.id)
+                    .id(RecordingDetailIdentity(
+                        recordingID: rec.id,
+                        libraryContext: store.libraryActivity.contextToken))
                     .onAppear {
                         print("ContentView.detail: showing recording \(rec.id.uuidString.prefix(8)) status=\(rec.status) segs=\(rec.segments.count) summary=\(rec.summary?.isEmpty == false) items=\(rec.actionItems?.count ?? 0)")
                     }
@@ -586,11 +599,11 @@ struct ContentView: View {
 private struct PermanentDeleteConfirmation: ViewModifier {
     @ObservedObject var multi: RecordingMultiSelection
     let title: (Set<UUID>) -> String
-    let onConfirm: (Set<UUID>) -> Void
+    let onConfirm: (RecordingMultiSelection.PermanentDeleteRequest) -> Void
 
     func body(content: Content) -> some View {
         content.confirmationDialog(
-            title(multi.pendingPermanentDelete ?? []),
+            title(multi.pendingPermanentDelete?.ids ?? []),
             isPresented: Binding(
                 get: { multi.pendingPermanentDelete != nil },
                 set: { if !$0 { multi.pendingPermanentDelete = nil } }
@@ -598,15 +611,20 @@ private struct PermanentDeleteConfirmation: ViewModifier {
             titleVisibility: .visible
         ) {
             Button("Delete Permanently", role: .destructive) {
-                guard let ids = multi.pendingPermanentDelete else { return }
+                guard let request = multi.pendingPermanentDelete else { return }
                 multi.pendingPermanentDelete = nil
-                onConfirm(ids)
+                onConfirm(request)
             }
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("The audio files and any transcripts will be permanently deleted. This can't be undone.")
         }
     }
+}
+
+private struct RecordingDetailIdentity: Hashable {
+    let recordingID: UUID
+    let libraryContext: RecordingLibraryActivity.ContextToken
 }
 
 private struct ModelDownloadBanner: View {
@@ -975,6 +993,9 @@ private struct QueueRow: View {
     /// Trash to restore from (same rationale as the context menu's permanent
     /// delete), so a stray click can't silently discard a recording.
     @State private var confirmingRemove = false
+    /// Epoch captured when this queue row was presented, so its delayed
+    /// Remove confirmation cannot delete a same-UUID row after a switch.
+    @State private var libraryContext: RecordingLibraryActivity.Context?
 
     private var isActive: Bool {
         transcription.activeRecordingID == recording.id
@@ -1060,6 +1081,7 @@ private struct QueueRow: View {
         } message: {
             Text("Transcription stops and the audio file is permanently deleted. This can't be undone.")
         }
+        .onAppear { libraryContext = store.libraryActivity.context }
     }
 
     /// Stop the transcription and move the recording to Recently Deleted so it
@@ -1078,6 +1100,7 @@ private struct QueueRow: View {
     /// the selection home if this row was selected so we don't leave a dangling
     /// detail pane.
     private func remove() {
+        guard let libraryContext, store.admitLibraryInput(libraryContext) else { return }
         transcription.cancel(recordingID: recording.id)
         store.permanentlyDelete(recording)
         if case .recording(let id) = selection, id == recording.id {

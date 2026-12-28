@@ -161,6 +161,15 @@ final class RecordingLibraryWriter: @unchecked Sendable {
         runSatisfiedWaiters()
     }
 
+    /// Checks both queued writes and failed writes whose data never reached disk.
+    @MainActor
+    func hasUnconfirmedWrites(to url: URL) -> Bool {
+        let key = key(for: url)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return handedOff[key, default: 0] > confirmed[key, default: 0]
+    }
+
     /// `generation` (or something newer) is on disk.
     private func confirm(_ generation: UInt64, key: String) {
         stateLock.lock()

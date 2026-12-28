@@ -15,7 +15,13 @@ final class RecordingMultiSelection: ObservableObject {
     /// Ids a permanent delete is waiting on a confirmation for. `ContentView`
     /// hosts the one dialog, so the bulk bar, the context menu and the
     /// Delete key all ask through here.
-    @Published var pendingPermanentDelete: Set<UUID>?
+    struct PermanentDeleteRequest {
+        let ids: Set<UUID>
+        let libraryContext: RecordingLibraryActivity.Context
+    }
+
+    @Published var pendingPermanentDelete: PermanentDeleteRequest?
+    @Published private(set) var libraryContext: RecordingLibraryActivity.Context?
 
     /// Row order as the list shows it, top to bottom.
     private(set) var visibleOrder: [UUID] = []
@@ -57,7 +63,12 @@ final class RecordingMultiSelection: ObservableObject {
         anchor = nil
     }
 
-    func setVisible(_ order: [UUID]) {
+    func setVisible(_ order: [UUID], in context: RecordingLibraryActivity.Context? = nil) {
+        if libraryContext != context {
+            clear()
+            pendingPermanentDelete = nil
+            libraryContext = context
+        }
         let pruned = ids.intersection(order)
         // `allVisibleSelected` (the bar's Select All) depends on the order
         // too, and the order is not published: a row arriving in a fully
@@ -81,9 +92,9 @@ final class RecordingMultiSelection: ObservableObject {
         return visibleOrder.filter { ids.contains($0) }
     }
 
-    func requestPermanentDelete(_ ids: Set<UUID>) {
+    func requestPermanentDelete(_ ids: Set<UUID>, in context: RecordingLibraryActivity.Context) {
         guard !ids.isEmpty else { return }
-        pendingPermanentDelete = ids
+        pendingPermanentDelete = PermanentDeleteRequest(ids: ids, libraryContext: context)
     }
 }
 
@@ -224,6 +235,8 @@ struct RecordingBulkActionBar: View {
 
     @State private var promptForNewFolder = false
     @State private var newFolderDraft = ""
+    @State private var newFolderContext: RecordingLibraryActivity.Context?
+    @State private var newFolderIDs: Set<UUID> = []
 
     var body: some View {
         // The sheet hangs off this VStack, which exists with or without the
@@ -232,8 +245,9 @@ struct RecordingBulkActionBar: View {
         // (rows leaving the list) can uncheck every row while the user is
         // still typing. Not a `Group`, whose modifiers go to its children:
         // with nothing checked there would be no view to host the sheet.
+        let context = store.libraryActivity.context
         VStack(spacing: 0) {
-            if !multi.isEmpty { bar }
+            if multi.libraryContext == context, !multi.isEmpty { bar(context: context) }
         }
         .sheet(isPresented: $promptForNewFolder) {
             FolderNameSheet(
@@ -241,18 +255,25 @@ struct RecordingBulkActionBar: View {
                 confirmLabel: "Create",
                 name: $newFolderDraft,
                 onConfirm: {
-                    if let created = store.createFolder(newFolderDraft) {
-                        store.assign(ids: multi.ids, toFolder: created)
+                    if let newFolderContext, store.admitLibraryInput(newFolderContext),
+                       let created = store.createFolder(newFolderDraft) {
+                        store.assign(ids: newFolderIDs, toFolder: created)
                         multi.clear()
                     }
-                    promptForNewFolder = false
+                    closeNewFolder()
                 },
-                onCancel: { promptForNewFolder = false }
+                onCancel: { closeNewFolder() }
             )
         }
     }
 
-    private var bar: some View {
+    private func closeNewFolder() {
+        promptForNewFolder = false
+        newFolderContext = nil
+        newFolderIDs = []
+    }
+
+    private func bar(context: RecordingLibraryActivity.Context) -> some View {
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 10) {
@@ -268,6 +289,7 @@ struct RecordingBulkActionBar: View {
                 Spacer()
                 if inTrash {
                     Button {
+                        guard store.admitLibraryInput(context) else { return }
                         store.restore(ids: multi.ids)
                         multi.clear()
                     } label: {
@@ -275,14 +297,18 @@ struct RecordingBulkActionBar: View {
                     }
                     .accessibilityIdentifier("bulk.restore")
                     Button(role: .destructive) {
-                        multi.requestPermanentDelete(multi.ids)
+                        guard store.admitLibraryInput(context) else { return }
+                        multi.requestPermanentDelete(multi.ids, in: context)
                     } label: {
                         Label("Delete Permanently…", systemImage: "trash.slash")
                     }
                     .accessibilityIdentifier("bulk.deletePermanently")
                 } else {
                     Menu {
-                        BulkFolderMenuItems(ids: multi.ids) {
+                        let ids = multi.ids
+                        BulkFolderMenuItems(ids: ids, context: context) {
+                            newFolderContext = context
+                            newFolderIDs = ids
                             newFolderDraft = ""
                             promptForNewFolder = true
                         }
@@ -292,6 +318,7 @@ struct RecordingBulkActionBar: View {
                     .fixedSize()
                     .accessibilityIdentifier("bulk.moveToFolder")
                     Button(role: .destructive) {
+                        guard store.admitLibraryInput(context) else { return }
                         store.softDelete(ids: multi.ids)
                         multi.clear()
                     } label: {
@@ -321,6 +348,7 @@ struct RecordingBulkActionBar: View {
 /// Shared by the bulk bar's menu and the multi-row context menu.
 struct BulkFolderMenuItems: View {
     let ids: Set<UUID>
+    let context: RecordingLibraryActivity.Context
     let onNewFolder: () -> Void
 
     @EnvironmentObject private var multi: RecordingMultiSelection
@@ -328,6 +356,7 @@ struct BulkFolderMenuItems: View {
 
     var body: some View {
         Button("None") {
+            guard store.admitLibraryInput(context) else { return }
             store.assign(ids: ids, toFolder: nil)
             multi.clear()
         }
@@ -335,12 +364,16 @@ struct BulkFolderMenuItems: View {
             Divider()
             ForEach(store.folders, id: \.self) { folder in
                 Button(folder) {
+                    guard store.admitLibraryInput(context) else { return }
                     store.assign(ids: ids, toFolder: folder)
                     multi.clear()
                 }
             }
         }
         Divider()
-        Button("New Folder…", action: onNewFolder)
+        Button("New Folder…") {
+            guard store.admitLibraryInput(context) else { return }
+            onNewFolder()
+        }
     }
 }

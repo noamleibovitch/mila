@@ -198,8 +198,25 @@ final class RecordingMultiSelectionTests: XCTestCase {
 
     func test_an_empty_permanent_delete_request_is_ignored() {
         let sel = RecordingMultiSelection()
-        sel.requestPermanentDelete([])
+        sel.requestPermanentDelete([], in: RecordingLibraryActivity().context)
         XCTAssertNil(sel.pendingPermanentDelete)
+    }
+
+    func test_switching_libraries_clears_selection_and_confirmation_even_with_the_same_ids() {
+        let sel = RecordingMultiSelection()
+        let first = RecordingLibraryActivity().context
+        let second = RecordingLibraryActivity().context
+        let ids = [UUID()]
+        sel.setVisible(ids, in: first)
+        sel.selectAllVisible()
+        sel.requestPermanentDelete(Set(ids), in: first)
+        XCTAssertEqual(sel.pendingPermanentDelete?.libraryContext, first)
+
+        sel.setVisible(ids, in: second)
+        XCTAssertTrue(sel.isEmpty)
+        XCTAssertNil(sel.pendingPermanentDelete)
+        XCTAssertEqual(sel.visibleOrder, ids)
+        XCTAssertEqual(sel.libraryContext, second)
     }
 
     // MARK: - Keys

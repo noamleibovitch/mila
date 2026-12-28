@@ -98,6 +98,26 @@ final class SpeakerNameSuggester {
     var maxConcurrent = 1
 
     private var cancellables: Set<AnyCancellable> = []
+    private let libraryLedger = RecordingLibraryWorkLedger(
+        owner: "Speaker names", reason: "A speaker-name suggestion is still running.")
+
+    var libraryWorkState: RecordingLibraryWorkState {
+        if !pending.isEmpty || !queue.isEmpty || !inFlight.isEmpty
+            || !cancelledRuns.isEmpty || !rerunRequested.isEmpty
+            || !libraryLedger.outstanding.isEmpty {
+            return .busy("Speaker names", "Finish speaker-name suggestions before changing folders.",
+                         generation: libraryLedger.generation)
+        }
+        return .idle("Speaker names", generation: libraryLedger.generation)
+    }
+
+    func resetLibraryContext() {
+        // Activation is permitted only after every producer has settled.
+        guard libraryWorkState.isIdle else { return }
+        pending.removeAll()
+        queue.removeAll()
+        rerunRequested.removeAll()
+    }
 
     init(store: RecordingStore,
          llmSettings: LLMSettings,
@@ -169,11 +189,15 @@ final class SpeakerNameSuggester {
     func suggestFromCalendar(recordingID id: UUID,
                              coordinator: PostRecordingCoordinator,
                              refreshMatch: Bool = false) async {
-        guard identity.suggestFromCalendar, coordinator.isCalendarMatchReady else { return }
+        guard identity.suggestFromCalendar, coordinator.isCalendarMatchReady,
+              let ticket = store.beginLibraryWork() else { return }
+        defer { store.finishLibraryWork(ticket) }
         await coordinator.calendarMatchSettled(for: id)
-        guard !Task.isCancelled, identity.suggestFromCalendar else { return }
+        guard !Task.isCancelled, identity.suggestFromCalendar,
+              store.admitLibraryInput(ticket.context) else { return }
         if refreshMatch { await coordinator.refreshCalendarMatch(for: id) }
         guard !Task.isCancelled, identity.suggestFromCalendar, coordinator.isCalendarMatchReady,
+              store.admitLibraryInput(ticket.context),
               let recording = liveRecording(id),
               let suggestion = CalendarSpeakerSuggestion.make(for: recording, myName: identity.resolvedName),
               !recording.actionableSpeakerNameSuggestions.contains(where: { $0.speaker == suggestion.speaker })
@@ -263,8 +287,12 @@ final class SpeakerNameSuggester {
         let runLLM = self.runLLM
         suggesterLog.log("started \(Self.shortID(id), privacy: .public) unnamed=\(unnamed.count, privacy: .public)")
 
+        let lifetime = libraryLedger.begin()
         let task = Task { @MainActor [weak self] in
-            defer { self?.runEnded(id: id, token: token) }
+            defer {
+                self?.libraryLedger.finish(lifetime)
+                self?.runEnded(id: id, token: token)
+            }
             let raw: String
             do {
                 raw = try await runLLM(call)

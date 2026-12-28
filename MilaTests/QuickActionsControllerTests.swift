@@ -24,6 +24,8 @@ final class QuickActionsControllerTests: XCTestCase {
     private var controller: QuickActionsController!
     private var languageDefaults: UserDefaults!
     private let languageSuite = "QuickActionsControllerTests.language"
+    private var sourceDefaults: UserDefaults!
+    private let sourceSuite = "QuickActionsControllerTests.liveSources"
 
     override func setUp() async throws {
         try await super.setUp()
@@ -42,6 +44,8 @@ final class QuickActionsControllerTests: XCTestCase {
         UserDefaults().removePersistentDomain(forName: languageSuite)
         languageDefaults = UserDefaults(suiteName: languageSuite)
         languageSettings = RecordingLanguageSettings(defaults: languageDefaults)
+        UserDefaults().removePersistentDomain(forName: sourceSuite)
+        sourceDefaults = UserDefaults(suiteName: sourceSuite)
         controller = QuickActionsController(session: session,
                                             store: store,
                                             transcription: service,
@@ -49,12 +53,14 @@ final class QuickActionsControllerTests: XCTestCase {
                                             postRecording: PostRecordingCoordinator(
                                                 store: store,
                                                 transcription: service,
-                                                llm: LLMSettings(defaults: UserDefaults(suiteName: "QuickActionsControllerTests.llm")!)))
+                                                llm: LLMSettings(defaults: UserDefaults(suiteName: "QuickActionsControllerTests.llm")!)),
+                                            defaults: sourceDefaults)
     }
 
     override func tearDown() async throws {
         if let tempRoot { try? FileManager.default.removeItem(at: tempRoot) }
         languageDefaults?.removePersistentDomain(forName: languageSuite)
+        sourceDefaults?.removePersistentDomain(forName: sourceSuite)
         try await super.tearDown()
     }
 
@@ -146,6 +152,184 @@ final class QuickActionsControllerTests: XCTestCase {
         XCTAssertTrue(session.state == .recording)
         controller.isStoppingRecording = false
         _ = await session.stop()
+    }
+
+    // MARK: - Live source changes during a recording
+
+    /// Both sources off auto-pauses through the backend's real pause path,
+    /// refuses Resume with a readable cause, and leaves Stop usable. The
+    /// accepted mic-off change is the only preference persisted.
+    func test_both_sources_off_pause_refuse_resume_and_keep_stop_usable() async throws {
+        try FileManager.default.createDirectory(at: store.recordingsDirectory,
+                                                withIntermediateDirectories: true)
+        let url = store.freshAudioURL(suggestedName: "BothSourcesOff")
+        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.4)
+        sourceDefaults.set(true, forKey: QuickActionsController.microphonePreferenceKey)
+        sourceDefaults.set(true, forKey: QuickActionsController.appAudioPreferenceKey)
+        await controller.startFakeRecordingForTesting(outputURL: url)
+
+        // A fake mic recording starts mic-included / app-excluded.
+        await controller.setLiveSource(.microphone, included: false)
+
+        XCTAssertFalse(session.micIncluded)
+        XCTAssertFalse(session.systemIncluded)
+        XCTAssertEqual(session.state, .paused)
+        XCTAssertTrue(session.autoPausedBySourceState)
+        XCTAssertFalse(sourceDefaults.bool(forKey: QuickActionsController.microphonePreferenceKey),
+                       "the accepted mic-off change persists for the next recording")
+
+        controller.resumeRecording()
+        XCTAssertTrue(controller.isPaused, "resume must be refused while both sources are off")
+        XCTAssertEqual(session.lastResumeRefusal,
+                       RecordingSession.ResumeRefusal.bothSourcesExcluded)
+        XCTAssertNotNil(controller.liveSourceError,
+                        "the refusal must be readable, not a silent no-op")
+
+        // Stop is not gated on `canRecord` or a source being included.
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertFalse(store.recordings.isEmpty)
+    }
+
+    /// Re-enabling a source resumes ONLY the automatic all-sources-off pause.
+    func test_reenabling_a_source_resumes_an_all_sources_off_pause() async {
+        let url = store.freshAudioURL(suggestedName: "AutoResume")
+        sourceDefaults.set(true, forKey: QuickActionsController.microphonePreferenceKey)
+        await controller.startFakeRecordingForTesting(outputURL: url)
+
+        await controller.setLiveSource(.microphone, included: false)
+        XCTAssertTrue(controller.isPaused)
+        XCTAssertTrue(session.autoPausedBySourceState)
+
+        await controller.setLiveSource(.microphone, included: true)
+        XCTAssertTrue(session.micIncluded)
+        XCTAssertFalse(controller.isPaused)
+        XCTAssertFalse(session.autoPausedBySourceState)
+        XCTAssertTrue(sourceDefaults.bool(forKey: QuickActionsController.microphonePreferenceKey))
+        _ = await session.stop()
+    }
+
+    /// A manual pause is never resumed by a source toggle, even when both
+    /// sources were off in between.
+    func test_source_toggles_never_auto_resume_a_manual_pause() async {
+        let url = store.freshAudioURL(suggestedName: "ManualPause")
+        await controller.startFakeRecordingForTesting(outputURL: url)
+
+        await controller.pauseRecording()
+        XCTAssertTrue(controller.isPaused)
+
+        await controller.setLiveSource(.microphone, included: false)
+        XCTAssertTrue(controller.isPaused)
+        XCTAssertFalse(session.autoPausedBySourceState)
+
+        await controller.setLiveSource(.microphone, included: true)
+        XCTAssertTrue(controller.isPaused, "a manual pause must survive the source toggle")
+        XCTAssertFalse(session.autoPausedBySourceState)
+
+        controller.resumeRecording()
+        XCTAssertFalse(controller.isPaused)
+        _ = await session.stop()
+    }
+
+    /// A failed lazy app-audio enable keeps the recording and the microphone
+    /// alive, marks the requested leg Unavailable, maps the permission flag,
+    /// and leaves the prior preferences untouched.
+    func test_failed_lazy_enable_keeps_other_source_and_prior_preferences() async {
+        let url = store.freshAudioURL(suggestedName: "EnableFailure")
+        sourceDefaults.set(true, forKey: QuickActionsController.microphonePreferenceKey)
+        sourceDefaults.set(false, forKey: QuickActionsController.appAudioPreferenceKey)
+        await controller.startFakeRecordingForTesting(outputURL: url)
+        session.system.bringUpOverride = {
+            throw SystemAudioRecorder.CaptureError.permissionDenied
+        }
+
+        await controller.setLiveSource(.appAudio, included: true)
+
+        XCTAssertEqual(session.state, .recording)
+        XCTAssertTrue(session.micIncluded, "the other source and recording stay alive")
+        XCTAssertFalse(session.systemIncluded)
+        XCTAssertTrue(session.systemUnavailable)
+        XCTAssertTrue(controller.isRecording)
+        XCTAssertTrue(controller.screenRecordingPermissionMissing)
+        XCTAssertNotNil(controller.liveSourceError)
+        XCTAssertFalse(sourceDefaults.bool(forKey: QuickActionsController.appAudioPreferenceKey),
+                       "a failed request must not persist the requested preference")
+        XCTAssertTrue(sourceDefaults.bool(forKey: QuickActionsController.microphonePreferenceKey),
+                      "the prior microphone preference is unchanged")
+        _ = await session.stop()
+    }
+
+    /// Only an accepted change persists its leg. A second change that arrives
+    /// while the first is still in flight is rejected by the session and must
+    /// not touch preferences or the other source.
+    func test_in_flight_change_is_rejected_without_persisting() async {
+        let url = store.freshAudioURL(suggestedName: "InFlight")
+        sourceDefaults.set(true, forKey: QuickActionsController.microphonePreferenceKey)
+        sourceDefaults.set(false, forKey: QuickActionsController.appAudioPreferenceKey)
+        await controller.startFakeRecordingForTesting(outputURL: url)
+
+        let held = HeldSystemBringUp()
+        session.system.bringUpOverride = { await held.wait() }
+        let first = Task { await controller.setLiveSource(.appAudio, included: true) }
+        for _ in 0..<400 where !held.hasStarted || !session.isChangingLiveSources {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(held.hasStarted)
+        XCTAssertTrue(session.isChangingLiveSources)
+
+        await controller.setLiveSource(.microphone, included: false)
+        XCTAssertNotNil(controller.liveSourceError)
+        XCTAssertTrue(session.micIncluded, "the in-flight request cannot change the other source")
+        XCTAssertTrue(controller.isRecording)
+        XCTAssertTrue(sourceDefaults.bool(forKey: QuickActionsController.microphonePreferenceKey))
+        XCTAssertFalse(sourceDefaults.bool(forKey: QuickActionsController.appAudioPreferenceKey))
+
+        held.release()
+        await first.value
+        XCTAssertTrue(session.systemIncluded)
+        XCTAssertTrue(sourceDefaults.bool(forKey: QuickActionsController.appAudioPreferenceKey),
+                      "the accepted app-audio change persists once it completes")
+        _ = await session.stop()
+    }
+
+    /// A request before any recording is rejected and writes nothing.
+    func test_live_source_change_while_idle_is_rejected_without_persisting() async {
+        sourceDefaults.set(false, forKey: QuickActionsController.microphonePreferenceKey)
+        sourceDefaults.set(false, forKey: QuickActionsController.appAudioPreferenceKey)
+
+        await controller.setLiveSource(.microphone, included: true)
+
+        XCTAssertFalse(controller.isRecording)
+        XCTAssertNotNil(controller.liveSourceError)
+        XCTAssertFalse(sourceDefaults.bool(forKey: QuickActionsController.microphonePreferenceKey))
+        XCTAssertFalse(sourceDefaults.bool(forKey: QuickActionsController.appAudioPreferenceKey))
+    }
+
+    /// A live source change deliberately narrows the captured audio, so the
+    /// post-stop diagnostics must not blame capture death or a dead mic for
+    /// it. These are the exact policies `stopRecording` applies.
+    func test_changed_sources_suppress_false_short_capture_and_empty_mic_guidance() {
+        XCTAssertFalse(QuickActionsController.shouldSurfaceShortCaptureWarning(
+            source: .microphone, wallClock: 1200, captured: 600, legsChanged: true))
+        XCTAssertTrue(QuickActionsController.shouldSurfaceShortCaptureWarning(
+            source: .microphone, wallClock: 1200, captured: 600, legsChanged: false))
+
+        XCTAssertFalse(QuickActionsController.shouldSurfaceEmptyMicGuidance(
+            source: .microphone, micFrames: 0, legsChanged: true,
+            micIncluded: false, systemIncluded: true, systemBuffers: 12, captured: 30),
+            "intentional mic mute with delivered app audio is not a dead microphone")
+        XCTAssertTrue(QuickActionsController.shouldSurfaceEmptyMicGuidance(
+            source: .microphone, micFrames: 0, legsChanged: false,
+            micIncluded: true, systemIncluded: false, systemBuffers: 0, captured: 0),
+            "an unchanged mic-only recording with zero frames is still a real failure")
+        XCTAssertTrue(QuickActionsController.shouldSurfaceEmptyMicGuidance(
+            source: .microphone, micFrames: 0, legsChanged: true,
+            micIncluded: true, systemIncluded: true, systemBuffers: 12, captured: 30),
+            "a mic that stayed included is not excused by a change to the other leg")
+        XCTAssertFalse(QuickActionsController.shouldSurfaceEmptyMicGuidance(
+            source: .meeting, micFrames: 0, legsChanged: false,
+            micIncluded: true, systemIncluded: true, systemBuffers: 12, captured: 30))
     }
 
     // MARK: - Pause and the short-capture heuristic
@@ -735,6 +919,152 @@ final class QuickActionsControllerTests: XCTestCase {
                        "the heavy finalize tail must run with the record button free")
     }
 
+    // MARK: - Held finalize-tail owner lifetime
+
+    /// The ledger obligation "QuickActions replaced/canceled finalization
+    /// tail", first half: admission happens synchronously, before the
+    /// scheduled Task body can run, and the token is retired only when the
+    /// real body has finished.
+    ///
+    /// The hold is the only inserted boundary. With no hold (production) the
+    /// body is unchanged; with it, the test can observe readiness in the
+    /// window between `finalizeTail` returning and the Task starting, and
+    /// again while the body is parked. The `.srt` written by the released
+    /// body proves the real tail ran rather than a stub.
+    func test_finalize_tail_admits_readiness_before_its_task_runs_and_settles_after_the_real_body() async throws {
+        try FileManager.default.createDirectory(at: store.recordingsDirectory,
+                                                withIntermediateDirectories: true)
+        // `.m4a` keeps the authoritative body on its real path but makes the
+        // trailing `compressRecordingAudio` a no-op, so the test needs no
+        // AVFoundation encode and no service worker.
+        let recording = Recording(
+            title: "held-finalize",
+            duration: 1,
+            source: .microphone,
+            audioFileName: "held-finalize.m4a",
+            status: .completed,
+            language: languageSettings.current.rawValue,
+            segments: [TranscriptSegment(start: 0, end: 1, text: "held tail body")],
+            fullText: "held tail body")
+        store.add(recording)
+
+        let baseline = controller.libraryWorkState
+        XCTAssertTrue(baseline.isIdle, "sanity: the controller starts idle")
+        let hold = FinalizeTailHold()
+        defer { hold.release() }
+
+        controller.finalizeTail(for: recording,
+                                liveTranscriptIsAuthoritative: true,
+                                holdBeforeTail: { await hold.wait() })
+
+        // Still inside the same main-actor turn: the Task has been created but
+        // cannot have started its body, and readiness is already busy because
+        // the token is inserted synchronously before that creation.
+        let admitted = controller.libraryWorkState
+        XCTAssertFalse(hold.entered, "the scheduled tail body must not have run yet")
+        XCTAssertFalse(admitted.isIdle,
+                       "readiness must be busy before the finalize Task body starts")
+        XCTAssertEqual(admitted.owner, "Recording")
+        XCTAssertEqual(admitted.generation, baseline.generation + 1,
+                       "admission must be the one generation step before the body runs")
+
+        let entered = await waitUntil { hold.entered }
+        XCTAssertTrue(entered, "the tail must reach the held async boundary")
+        XCTAssertFalse(controller.libraryWorkState.isIdle,
+                       "readiness must stay busy while the tail is held")
+        XCTAssertEqual(controller.libraryWorkState.generation, admitted.generation)
+
+        let srt = store.recordingsDirectory
+            .appendingPathComponent("held-finalize.srt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: srt.path),
+                       "the held tail must not have run its real body yet")
+
+        hold.release()
+        let settled = await waitUntil { controller.libraryWorkState.isIdle }
+        XCTAssertTrue(settled)
+        XCTAssertGreaterThan(controller.libraryWorkState.generation, admitted.generation)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: srt.path),
+                      "the released tail must complete the real finalization body")
+        await controller.awaitFinalizeTails()
+    }
+
+    /// The ledger obligation "QuickActions replaced/canceled finalization
+    /// tail", replacement half: a second `finalizeTail` for the same id
+    /// cancels the first, but cancellation only stops the old task at its
+    /// next suspension — it cannot retire the newer owner. The old task's
+    /// token and the new task's token are independent, so readiness must stay
+    /// busy after the canceled old tail unwinds and only settle when the new
+    /// tail finishes.
+    func test_replaced_finalize_tail_cannot_retire_the_newer_owner_while_the_canceled_tail_unwinds() async throws {
+        try FileManager.default.createDirectory(at: store.recordingsDirectory,
+                                                withIntermediateDirectories: true)
+        let recording = Recording(
+            title: "replaced-finalize",
+            duration: 1,
+            source: .microphone,
+            audioFileName: "replaced-finalize.m4a",
+            status: .completed,
+            language: languageSettings.current.rawValue,
+            segments: [TranscriptSegment(start: 0, end: 1, text: "replaced tail body")],
+            fullText: "replaced tail body")
+        store.add(recording)
+
+        let first = FinalizeTailHold()
+        let second = FinalizeTailHold()
+        defer {
+            first.release()
+            second.release()
+        }
+
+        controller.finalizeTail(for: recording,
+                                liveTranscriptIsAuthoritative: true,
+                                holdBeforeTail: { await first.wait() })
+        let firstAdmission = controller.libraryWorkState
+        XCTAssertFalse(firstAdmission.isIdle)
+        let enteredFirst = await waitUntil { first.entered }
+        XCTAssertTrue(enteredFirst)
+
+        // Replace the same-id tail. The old Task is canceled, but it is parked
+        // on a checked continuation, so it stays counted until the test lets
+        // it unwind.
+        controller.finalizeTail(for: recording,
+                                liveTranscriptIsAuthoritative: true,
+                                holdBeforeTail: { await second.wait() })
+        let secondAdmission = controller.libraryWorkState
+        XCTAssertGreaterThan(secondAdmission.generation, firstAdmission.generation)
+        XCTAssertFalse(secondAdmission.isIdle)
+        let enteredSecond = await waitUntil { second.entered }
+        XCTAssertTrue(enteredSecond)
+        XCTAssertFalse(controller.libraryWorkState.isIdle,
+                       "the canceled old tail is still unwinding and the new owner is held")
+
+        let srt = store.recordingsDirectory
+            .appendingPathComponent("replaced-finalize.srt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: srt.path))
+
+        // Let only the canceled old tail go. It runs its own body and defer;
+        // the generation moves, but the newer token must remain outstanding.
+        first.release()
+        let oldRetired = await waitUntil {
+            controller.libraryWorkState.generation > secondAdmission.generation
+        }
+        XCTAssertTrue(oldRetired, "the canceled old tail must unwind and retire its own token")
+        let afterOld = controller.libraryWorkState
+        XCTAssertFalse(afterOld.isIdle,
+                       "the old same-id tail must not retire the newer owner's ticket")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: srt.path),
+                      "the canceled old tail must unwind through its real finalization body")
+
+        // Only the newer owner can settle readiness now.
+        second.release()
+        let settled = await waitUntil { controller.libraryWorkState.isIdle }
+        XCTAssertTrue(settled)
+        XCTAssertGreaterThan(controller.libraryWorkState.generation,
+                             afterOld.generation,
+                             "the newer owner's retirement is the final generation step")
+        await controller.awaitFinalizeTails()
+    }
+
     /// island-io/mila#86: `stopRecording` no longer blocks the Record button
     /// on the final Live-AI summary tick. Instead, for an authoritative
     /// Live-AI recording, `finalizeTail` regenerates the summary from the FULL
@@ -1117,6 +1447,30 @@ final class QuickActionsControllerTests: XCTestCase {
     }
 }
 
+/// Parks a `finalizeTail` at the seam after its lifetime token is admitted
+/// and before its body runs. Main-actor state so the test can read `entered`
+/// from the synchronous polling helper; `release()` is idempotent so a
+/// failing assertion's teardown can always let the tail settle.
+@MainActor
+private final class FinalizeTailHold {
+    private(set) var entered = false
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        entered = true
+        guard !released else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+}
+
 /// Holds a fake bring-up open until the test opens it. The override runs on a
 /// detached task, so the gate is an actor rather than main-actor state.
 private actor CaptureStartGate {
@@ -1191,4 +1545,24 @@ final class ShortCapturePolicyTests: XCTestCase {
             source: .meeting, wallClock: wall, captured: wall * ratio - 0.5))
     }
 
+}
+
+/// Deterministic hold for a synthetic system-audio bring-up. The override
+/// signals that it has started, then waits until the test releases it, so an
+/// in-flight `setLiveSource` request can be observed without any real
+/// ScreenCaptureKit stream.
+@MainActor
+private final class HeldSystemBringUp {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var hasStarted = false
+
+    func wait() async {
+        hasStarted = true
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
 }
