@@ -422,9 +422,12 @@ struct ContentView: View {
     }
 
     private var trashOpenRecordingTitle: String {
-        let title = pendingTrashRecording?.id
-            .flatMap { id in store.recordings.first(where: { $0.id == id }) }?.title
-        return title.map { "Move \u{201C}\($0)\u{201D} to Trash?" } ?? "Move this recording to Trash?"
+        guard let request = pendingTrashRecording,
+              store.admitLibraryInput(request.context),
+              let recording = store.recordings.first(where: { $0.id == request.id }) else {
+            return "Move this recording to Trash?"
+        }
+        return "Move \u{201C}\(recording.title)\u{201D} to Trash?"
     }
 
     private func confirmTrashOpenRecording() {
