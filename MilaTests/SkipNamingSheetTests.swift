@@ -454,6 +454,37 @@ final class SkipNamingSheetTests: XCTestCase {
         try await waitFor { main.page.selection == .recording(id) }
     }
 
+    func test_a_waiting_recording_does_not_open_while_a_newer_one_is_starting() async throws {
+        let controller = try XCTUnwrap(self.controller)
+        storage.skipsNamingSheet = true
+        await stub.setDefaultCanned([TranscriptSegment(start: 0, end: 0.3, text: "Older voice memo")])
+        let older = try await startRecording()
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+        let olderID = try XCTUnwrap(row(for: older)?.id)
+        XCTAssertEqual(controller.savedRecordingToOpen, olderID)
+
+        controller.microphonePermissionOverride = { true }
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        session.mic.bringUpOverride = {
+            for await _ in gate {}
+            throw CancellationError()
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await controller.toggleRecord(microphone: true, appAudio: false)
+            }
+            defer { release.finish() }
+
+            try await waitFor { controller.isStartingRecording }
+            XCTAssertFalse(controller.isRecording)
+            XCTAssertNil(controller.takeSavedRecordingToOpen())
+            XCTAssertNil(controller.savedRecordingToOpen)
+            XCTAssertEqual(row(for: older)?.id, olderID)
+        }
+    }
+
     /// The page changes by itself, possibly while the user is renaming
     /// another recording.
     func test_a_title_still_being_typed_is_kept_when_another_recording_opens() async throws {
