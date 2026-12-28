@@ -644,13 +644,18 @@ private struct OpenAutoSavedRecording: ViewModifier {
     @EnvironmentObject private var actions: QuickActionsController
 
     func body(content: Content) -> some View {
-        let onMainWindowReady: (@MainActor () -> Void)? = actions.autoSaveRevealID == nil ? nil : {
-            if let id = actions.consumeAutoSaveReveal() {
-                selection = .recording(id)
-            }
-        }
-        return content.background(MenuBarMainWindowBridge(controller: windowController,
-                                                          onMainWindowReady: onMainWindowReady))
+        content.background(MenuBarMainWindowBridge(controller: windowController,
+                                                   onMainWindowReady: onMainWindowReady))
+    }
+
+    private var onMainWindowReady: (@MainActor () -> Void)? {
+        guard actions.autoSaveRevealID != nil else { return nil }
+        return openSavedRecording
+    }
+
+    private func openSavedRecording() {
+        guard let id = actions.consumeAutoSaveReveal() else { return }
+        selection = .recording(id)
     }
 }
 
