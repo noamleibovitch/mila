@@ -307,11 +307,7 @@ struct ContentView: View {
         .onChange(of: shareImporter.lastImport) { _, completion in
             if let completion { selection = .recording(completion.recordingID) }
         }
-        // Only the resident main window can open an auto-saved recording.
-        .background(MenuBarMainWindowBridge(
-            controller: windowController,
-            onMainWindowReady: actions.autoSaveRevealID == nil ? nil : consumeAutoSaveReveal
-        ))
+        .modifier(OpenAutoSavedRecording(selection: $selection, windowController: windowController))
         // If the revealed recording is permanently deleted (or auto-dropped
         // as a short+empty misfire) while still selected, settle back to Home
         // rather than showing a detail pane for a row that is gone. No data
@@ -455,15 +451,6 @@ struct ContentView: View {
         guard let id = selectedRecordingID,
               store.recordings.contains(where: { $0.id == id && !$0.isTrashed }) else { return false }
         return postRecording.autoSuggestingIDs.contains(id)
-    }
-
-    /// Consume the controller's one-shot auto-save reveal: select the saved
-    /// recording so the user sees it (and can rename it later) without the
-    /// rename sheet. Only an existing, untrashed row is revealed — a row that
-    /// was already auto-dropped (short + empty) is skipped.
-    private func consumeAutoSaveReveal() {
-        guard let id = actions.consumeAutoSaveReveal() else { return }
-        selection = .recording(id)
     }
 
     /// True iff the detail pane is currently rendering `LiveAIRecordingView`
@@ -646,6 +633,24 @@ private struct ModelDownloadBanner: View {
         .padding(.vertical, 10)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+    }
+}
+
+/// Only the resident main window can open an auto-saved recording.
+@MainActor
+private struct OpenAutoSavedRecording: ViewModifier {
+    @Binding var selection: SidebarSelection?
+    let windowController: MenuBarWindowController
+    @EnvironmentObject private var actions: QuickActionsController
+
+    func body(content: Content) -> some View {
+        let onMainWindowReady: (@MainActor () -> Void)? = actions.autoSaveRevealID == nil ? nil : {
+            if let id = actions.consumeAutoSaveReveal() {
+                selection = .recording(id)
+            }
+        }
+        return content.background(MenuBarMainWindowBridge(controller: windowController,
+                                                          onMainWindowReady: onMainWindowReady))
     }
 }
 
