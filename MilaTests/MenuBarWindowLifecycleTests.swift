@@ -82,6 +82,28 @@ final class MenuBarWindowLifecycleTests: XCTestCase {
         XCTAssertEqual(presentations.count, 1, "The explanation is once only")
     }
 
+    func test_only_the_resident_windows_attachment_delivers_a_pending_handoff() async {
+        let controller = makeController()
+        let resident = makeWindow()
+        let secondary = makeWindow("Secondary")
+        controller.attach(window: resident)
+        defer { controller.detach(window: resident) }
+
+        var delivered: [String] = []
+        let secondaryAttachment = MenuBarWindowAttachmentView()
+        secondaryAttachment.controller = controller
+        secondaryAttachment.onMainWindowReady = { delivered.append("secondary") }
+        secondary.contentView = secondaryAttachment
+
+        let mainAttachment = MenuBarWindowAttachmentView()
+        mainAttachment.controller = controller
+        mainAttachment.onMainWindowReady = { delivered.append("main") }
+        resident.contentView = mainAttachment
+
+        await waitUntil { delivered.contains("main") }
+        XCTAssertEqual(delivered, ["main"])
+    }
+
     func test_window_without_an_original_delegate_is_still_wrapped() {
         let controller = makeController()
         let window = makeWindow()

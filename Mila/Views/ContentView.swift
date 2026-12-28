@@ -3,6 +3,8 @@ import AppKit
 import ScreenCaptureKit
 
 struct ContentView: View {
+    let windowController: MenuBarWindowController
+
     @EnvironmentObject private var store: RecordingStore
     @EnvironmentObject private var transcription: TranscriptionService
     @EnvironmentObject private var actions: QuickActionsController
@@ -305,11 +307,11 @@ struct ContentView: View {
         .onChange(of: shareImporter.lastImport) { _, completion in
             if let completion { selection = .recording(completion.recordingID) }
         }
-        // Auto-save (#288): reveal the recording an ordinary Stop just saved
-        // instead of opening the rename sheet. Consumed on change and on
-        // appearance (the reveal can land before this view is mounted).
-        .onChange(of: actions.autoSaveRevealID) { _, _ in consumeAutoSaveReveal() }
-        .onAppear { consumeAutoSaveReveal() }
+        // Only the resident main window can open an auto-saved recording.
+        .background(MenuBarMainWindowBridge(
+            controller: windowController,
+            onMainWindowReady: actions.autoSaveRevealID == nil ? nil : consumeAutoSaveReveal
+        ))
         // If the revealed recording is permanently deleted (or auto-dropped
         // as a short+empty misfire) while still selected, settle back to Home
         // rather than showing a detail pane for a row that is gone. No data

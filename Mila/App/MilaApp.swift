@@ -1201,7 +1201,7 @@ struct MilaApp: App {
         // scene below — see `AppSceneChurnProbe` for why that is counted.
         let _ = AppSceneChurnProbe.noteBodyEvaluation()
         WindowGroup("Mila", id: "main") {
-            ContentView()
+            ContentView(windowController: appDelegate.menuBarWindow)
                 .environmentObject(store)
                 .environmentObject(storageSettings)
                 .environmentObject(modelManager)
@@ -1318,10 +1318,6 @@ struct MilaApp: App {
                 .environmentObject(obsidianExporter)
                 .environmentObject(postRecordingCommandSettings)
                 .environmentObject(postRecordingCommandRunner)
-                // Register ONLY this window with the resident controller:
-                // X hides it (keeping the recording and view state alive)
-                // instead of destroying it. Settings/panels are untouched.
-                .background(MenuBarMainWindowBridge(controller: appDelegate.menuBarWindow))
         }
         .commands {
             CommandGroup(after: .appInfo) {
