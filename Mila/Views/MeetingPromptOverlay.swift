@@ -244,9 +244,16 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     /// Give the next waiting call its countdown, once nothing is in its way.
     private func presentWaitingMeeting() {
-        guard card == nil, automaticStart == nil, !waiting.isEmpty,
+        guard card == nil, automaticStart == nil,
               actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
-        present(MeetingPrompt(app: waiting.removeFirst(), kind: .start, automatic: true))
+        while !waiting.isEmpty {
+            let app = waiting.removeFirst()
+            let appID = app.bundleID
+            guard let meeting = meetings[appID], !meeting.declined, !meeting.recordingUsed,
+                  settings.mode(forBundleID: appID) == .auto, mayAct(for: appID) else { continue }
+            present(MeetingPrompt(app: app, kind: .start, automatic: true))
+            return
+        }
     }
 
     /// The inverse of `handleMeetingStart`: a meeting we were tracking went
@@ -416,6 +423,8 @@ final class MeetingPromptCoordinator: ObservableObject {
             guard prompt.automatic, !shown.automatic else { return }
             hidePanel()
         }
+        // A fresh detector report can show a waiting call before the queue drains.
+        if prompt.kind == .start { waiting.removeAll { $0 == prompt.app } }
         let card = MeetingPromptCard(prompt: prompt,
                                      mode: settings.mode(forBundleID: prompt.app.bundleID),
                                      canChangeMode: !settings.appModesAreManaged)

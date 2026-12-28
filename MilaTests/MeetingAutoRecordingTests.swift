@@ -582,6 +582,26 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(shown?.automatic, true)
     }
 
+    func test_declining_a_waiting_call_after_its_microphone_returns_does_not_offer_it_again() async throws {
+        beginSecondCallDuringCountdown()
+        recorder.failsToStart = true
+        runOut()
+        await settle()
+        XCTAssertEqual(shown?.app, zoom)
+        XCTAssertEqual(shown?.startFailed, true)
+
+        // Teams briefly loses its microphone and the detector reports the same
+        // call again. Its automatic countdown replaces Zoom's failure message.
+        beginCall(zoom)
+        beginCall(zoom, teams)
+        XCTAssertEqual(shown?.app, teams)
+        XCTAssertEqual(shown?.automatic, true)
+        try click(coordinator.declinePrompt)
+
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 1, "only Zoom's failed start was attempted")
+    }
+
     /// What ends a countdown ends the wait for one as well.
     func test_a_waiting_call_is_forgotten_with_everything_that_ends_a_countdown() async throws {
         let ends: [(String, () async -> Void)] = [
