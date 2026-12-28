@@ -474,6 +474,79 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(shown?.automatic, true)
     }
 
+    func test_cancelling_one_automatic_start_gives_the_other_call_a_full_countdown() async throws {
+        setMode(.auto, zoom)
+        setMode(.auto, teams)
+        beginCall(zoom)
+        let first = try XCTUnwrap(shown)
+        coordinator.advanceCountdown(by: 1)
+
+        beginCall(zoom, teams)
+        XCTAssertEqual(shown?.id, first.id)
+        coordinator.declinePrompt(id: first.id)
+
+        XCTAssertEqual(shown?.app, teams)
+        XCTAssertEqual(shown?.automatic, true)
+        XCTAssertEqual(coordinator.card?.remaining, MeetingPromptCard.countdownSeconds)
+        XCTAssertEqual(recorder.starts, 0)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.starts, 1)
+    }
+
+    func test_a_deferred_automatic_start_is_dropped_when_its_call_ends_or_auto_is_revoked() throws {
+        for ended in [true, false] {
+            setMode(.auto, zoom)
+            setMode(.auto, teams)
+            beginCall(zoom)
+            let first = try XCTUnwrap(shown)
+            beginCall(zoom, teams)
+            if ended {
+                endCalls(leaving: zoom)
+            } else {
+                setMode(.off, teams)
+                setMode(.auto, teams)
+            }
+            coordinator.declinePrompt(id: first.id)
+            XCTAssertNil(shown)
+            endCalls()
+        }
+    }
+
+    func test_running_the_first_start_does_not_restart_capture_for_the_deferred_call() async {
+        setMode(.auto, zoom)
+        setMode(.auto, teams)
+        beginCall(zoom)
+        beginCall(zoom, teams)
+        runOut()
+        await settle()
+        XCTAssertEqual(recorder.starts, 1)
+
+        recorder.endRecording()
+        await settle()
+        endCalls(leaving: teams)
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 1)
+    }
+
+    func test_locking_clears_the_visible_and_deferred_automatic_starts() async throws {
+        setMode(.auto, zoom)
+        setMode(.auto, teams)
+        beginCall(zoom)
+        let first = try XCTUnwrap(shown)
+        beginCall(zoom, teams)
+
+        await setScreenLocked(true)
+        XCTAssertNil(shown)
+        await setScreenLocked(false)
+
+        // Ending Zoom after unlock would otherwise drain the deferred call.
+        endCalls(leaving: teams)
+        coordinator.declinePrompt(id: first.id)
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 0)
+    }
+
     func test_the_same_call_does_not_restart_a_countdown_already_on_screen() throws {
         setMode(.auto)
         beginCall(zoom)

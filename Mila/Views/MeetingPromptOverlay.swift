@@ -134,6 +134,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     private var asleep = false
     private var subscriptions: Set<AnyCancellable> = []
     private var meetings: [String: Meeting] = [:]
+    /// Calls detected while another automatic start countdown was visible.
+    /// They get their own full countdown if capture stays idle.
+    private var deferredAutomaticStarts: [MeetingDetector.App] = []
     private var automaticStart: (appID: String, cancellation: CaptureStartCancellation)?
     private var automaticRecording: AutomaticRecording?
 
@@ -240,9 +243,13 @@ final class MeetingPromptCoordinator: ObservableObject {
     private func handleMeetingEnd(app: MeetingDetector.App) {
         let appID = app.bundleID
         let ended = meetings.removeValue(forKey: appID)
+        deferredAutomaticStarts.removeAll { $0.bundleID == appID }
         if let prompt = card?.prompt, prompt.kind == .start, prompt.app == app { hidePanel() }
         if automaticStart?.appID == appID { cancelAutomaticStart() }
-        guard let url = actions.meetingRecordingURL else { return }
+        guard let url = actions.meetingRecordingURL else {
+            presentNextAutomaticStart()
+            return
+        }
         // Another call is still on, and this recording may be the only one of it.
         let inAnotherCall = meetings.keys.contains { settings.mode(forBundleID: $0) != .off }
         let ownsRecording = automaticRecording.map {
@@ -267,6 +274,7 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     private func markRecordingUsed() {
         guard actions.meetingRecordingURL != nil || actions.isStartingRecording else { return }
+        deferredAutomaticStarts.removeAll()
         for appID in meetings.keys { meetings[appID]?.recordingUsed = true }
     }
 
@@ -280,6 +288,8 @@ final class MeetingPromptCoordinator: ObservableObject {
         }
         if let start = automaticStart, !isAuto(start.appID) { cancelAutomaticStart() }
         if let recording = automaticRecording, !isAuto(recording.appID) { automaticRecording = nil }
+        deferredAutomaticStarts.removeAll { !isAuto($0.bundleID) }
+        presentNextAutomaticStart()
         if settings.enabled {
             if !headless { detector.start() }
         } else {
@@ -296,6 +306,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     }
 
     private func cancelEverythingPending() {
+        deferredAutomaticStarts.removeAll()
         hidePanel()
         cancelAutomaticStart()
     }
@@ -316,6 +327,7 @@ final class MeetingPromptCoordinator: ObservableObject {
             // Nobody answered. That is not a "no": the prompt may come back if
             // the detector sees the same call start again.
             hidePanel()
+            presentNextAutomaticStart()
         }
     }
 
@@ -344,6 +356,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         guard let prompt = card?.prompt, prompt.id == id else { return }
         if prompt.kind == .start { meetings[prompt.app.bundleID]?.declined = true }
         hidePanel()
+        presentNextAutomaticStart()
     }
 
     /// "Don't show this for X".
@@ -360,6 +373,9 @@ final class MeetingPromptCoordinator: ObservableObject {
         let failed = MeetingPrompt(app: prompt.app, kind: .start, automatic: false, startFailed: true)
         guard actions.canStartMeetingRecording else { return present(failed) }
 
+        // A start has been chosen for this overlap. A later Stop must not
+        // silently start another recording for one of these calls.
+        deferredAutomaticStarts.removeAll()
         let cancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
         guard prompt.automatic else {
             // The user asked for this one, so it is theirs to stop as well.
@@ -383,14 +399,32 @@ final class MeetingPromptCoordinator: ObservableObject {
 
     // MARK: - The panel
 
-    /// Show `prompt`, unless one is already up. Only an automatic prompt
-    /// replaces another, and only one that just asks: the user counts on it.
+    private func presentNextAutomaticStart() {
+        guard card == nil, automaticStart == nil, actions.meetingRecordingURL == nil,
+              !actions.isStartingRecording else { return }
+        while !deferredAutomaticStarts.isEmpty {
+            let app = deferredAutomaticStarts.removeFirst()
+            let appID = app.bundleID
+            guard let meeting = meetings[appID], !meeting.declined, !meeting.recordingUsed,
+                  settings.mode(forBundleID: appID) == .auto, mayAct(for: appID) else { continue }
+            present(MeetingPrompt(app: app, kind: .start, automatic: true))
+            return
+        }
+    }
+
+    /// Keep an automatic countdown on screen. A second automatic start can
+    /// wait for its own turn. An automatic prompt can replace one that asks.
     private func present(_ prompt: MeetingPrompt) {
         guard mayAct(for: prompt.app.bundleID) else { return }
         if let shown = card?.prompt {
+            if shown.automatic && prompt.automatic && shown.kind == .start && prompt.kind == .start
+                && shown.app != prompt.app && !deferredAutomaticStarts.contains(prompt.app) {
+                deferredAutomaticStarts.append(prompt.app)
+            }
             guard prompt.automatic, !shown.automatic else { return }
             hidePanel()
         }
+        deferredAutomaticStarts.removeAll { $0 == prompt.app }
         let card = MeetingPromptCard(prompt: prompt,
                                      mode: settings.mode(forBundleID: prompt.app.bundleID),
                                      canChangeMode: !settings.appModesAreManaged)
