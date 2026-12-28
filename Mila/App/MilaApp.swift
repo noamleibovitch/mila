@@ -1641,6 +1641,15 @@ struct MilaApp: App {
                     .error("auto-save fixture: could not prepare synthetic recording audio")
                 return
             }
+            // XCTest records the primary display. Keep the isolated test's
+            // recording controls on that display even on a multi-display Mac.
+            if CommandLine.arguments.contains("--uitests"),
+               let window = appDelegate.menuBarWindow.mainWindow,
+               let screen = NSScreen.screens.first, window.screen?.frame != screen.frame {
+                let visible = screen.visibleFrame
+                window.setFrameOrigin(NSPoint(x: max(visible.minX, visible.midX - window.frame.width / 2),
+                                              y: max(visible.minY, visible.midY - window.frame.height / 2)))
+            }
         }
         // Start through QuickActionsController, NOT session directly. Routing
         // via `startFakeRecordingForTesting` sets `activeJob = .recording` so
