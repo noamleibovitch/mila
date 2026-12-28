@@ -1264,21 +1264,6 @@ struct MilaApp: App {
         dictationController.storageSettings = storage
         _dictation = StateObject(wrappedValue: dictationController)
 
-        // Hand the delegate what its quit, sleep and screen-lock paths stop
-        // NOW, not when the main window first appears (`wireDelegate()`, which
-        // sets the same objects again). The dictation hotkeys are registered
-        // above, so a dictation can start before any window exists, and a
-        // quit then skipped `beginShutdown()` and the dictation cancel, and
-        // left the Whisper context for `exit()` to tear down (#437). The
-        // delegate holds these weakly; the `@StateObject`s above own them.
-        // The importers stay with `wireDelegate()`, which drains the opens
-        // buffered until the window is up.
-        appDelegate.transcription = svc
-        appDelegate.session = session
-        appDelegate.dictation = dictationController
-        appDelegate.modelManager = mgr
-        appDelegate.actions = actions
-
 #if DEBUG
         // Bounded native fixture: start the app's real fake-recording start
         // path (real controller bookkeeping and the real session buffer/WAV
@@ -1399,6 +1384,18 @@ struct MilaApp: App {
         _libraryReadiness = StateObject(wrappedValue: readiness)
         _recordingLocation = StateObject(wrappedValue: location)
         _startupRecoveryWork = StateObject(wrappedValue: startupWork)
+
+        // Register the quit, sleep and lock dependencies before the first
+        // window appears. Dictation can start from its hotkey before then,
+        // and the delegate must already be able to cancel it (#437).
+        // The delegate holds these weakly; the state objects own them.
+        // `wireDelegate()` attaches importers and drains buffered opens.
+        appDelegate.transcription = svc
+        appDelegate.session = session
+        appDelegate.dictation = dictationController
+        appDelegate.modelManager = mgr
+        appDelegate.actions = actions
+
         location.isMCPEnabled = { [weak mcpAccess] in mcpAccess?.enabled == true }
 #if DEBUG
         switch folderScenario {
