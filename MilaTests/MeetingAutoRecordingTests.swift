@@ -602,6 +602,45 @@ final class MeetingAutoRecordingTests: XCTestCase {
         XCTAssertEqual(recorder.starts, 1, "only Zoom's failed start was attempted")
     }
 
+    func test_a_failed_manual_retry_gives_the_waiting_call_its_countdown() async throws {
+        try await retryWithAnotherCallWaiting(succeeds: false)
+        XCTAssertNil(recorder.meetingRecordingURL)
+        XCTAssertEqual(shown?.app, teams)
+        XCTAssertEqual(shown?.automatic, true)
+        XCTAssertEqual(coordinator.card?.remaining, MeetingPromptCard.countdownSeconds)
+    }
+
+    func test_a_successful_manual_retry_does_not_start_the_waiting_call() async throws {
+        try await retryWithAnotherCallWaiting(succeeds: true)
+        XCTAssertNotNil(recorder.meetingRecordingURL)
+        XCTAssertNil(shown)
+        recorder.endRecording()
+        await settle()
+        endCalls(leaving: teams)
+        XCTAssertNil(shown)
+        XCTAssertEqual(recorder.starts, 2)
+    }
+
+    private func retryWithAnotherCallWaiting(succeeds: Bool) async throws {
+        beginSecondCallDuringCountdown()
+        recorder.failsToStart = true
+        runOut()
+        await settle()
+        XCTAssertEqual(shown?.app, zoom)
+        XCTAssertEqual(shown?.startFailed, true)
+
+        // This retry publishes .starting even if it never starts recording.
+        recorder.delaysStart = true
+        recorder.failsToStart = !succeeds
+        try click(coordinator.performPrompt)
+        await settle()
+        XCTAssertTrue(recorder.startIsWaiting)
+        XCTAssertNil(shown)
+        recorder.finishStart()
+        await settle()
+        XCTAssertEqual(recorder.starts, 2)
+    }
+
     /// What ends a countdown ends the wait for one as well.
     func test_a_waiting_call_is_forgotten_with_everything_that_ends_a_countdown() async throws {
         let ends: [(String, () async -> Void)] = [

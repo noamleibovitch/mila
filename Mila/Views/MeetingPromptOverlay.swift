@@ -139,6 +139,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// Auto calls that began while another automatic start was in the way. The
     /// detector reports a call once, so they are remembered here.
     private var waiting: [MeetingDetector.App] = []
+    /// A retry the user accepted after a failed automatic start. A queued
+    /// call stays eligible until this retry actually starts recording.
+    private var retryingStart = false
     private var automaticRecording: AutomaticRecording?
 
     /// The prompt on screen, if any. Never more than one. Not `@Published`:
@@ -230,21 +233,21 @@ final class MeetingPromptCoordinator: ObservableObject {
         let mode = settings.mode(forBundleID: appID)
         // A call is on again: keep recording it.
         if mode != .off, let prompt = card?.prompt, prompt.kind == .stop, prompt.automatic { hidePanel() }
-        guard let meeting = meetings[appID], !meeting.declined else { return }
+        guard let meeting = meetings[appID], !meeting.declined, mayAct(for: appID) else { return }
         let automatic = mode == .auto && !meeting.recordingUsed
-        if automatic, automaticStart != nil || card?.prompt.automatic == true {
+        if automatic, automaticStart != nil || retryingStart || card?.prompt.automatic == true {
             if card?.prompt.app != app, !waiting.contains(app) { waiting.append(app) }
             return
         }
         // A Record click that is still bringing capture up counts as
         // recording here: the user has already chosen (#293).
-        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
+        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording, !retryingStart else { return }
         present(MeetingPrompt(app: app, kind: .start, automatic: automatic))
     }
 
     /// Give the next waiting call its countdown, once nothing is in its way.
     private func presentWaitingMeeting() {
-        guard card == nil, automaticStart == nil,
+        guard card == nil, automaticStart == nil, !retryingStart,
               actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
         while !waiting.isEmpty {
             let app = waiting.removeFirst()
@@ -289,9 +292,10 @@ final class MeetingPromptCoordinator: ObservableObject {
     }
 
     private func markRecordingUsed() {
-        // An automatic start under way is only about its own call so far.
+        // An automatic start or its retry is only about its own call until
+        // capture succeeds.
         guard actions.meetingRecordingURL != nil
-                || (actions.isStartingRecording && automaticStart == nil) else { return }
+                || (actions.isStartingRecording && automaticStart == nil && !retryingStart) else { return }
         for appID in meetings.keys { meetings[appID]?.recordingUsed = true }
         waiting.removeAll()
     }
@@ -386,14 +390,22 @@ final class MeetingPromptCoordinator: ObservableObject {
     private func startRecording(_ prompt: MeetingPrompt) {
         let appID = prompt.app.bundleID
         // The user was faster, through the Record button or the menu bar.
-        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording else { return }
+        guard actions.meetingRecordingURL == nil, !actions.isStartingRecording, !retryingStart else { return }
         let failed = MeetingPrompt(app: prompt.app, kind: .start, automatic: false, startFailed: true)
         guard actions.canStartMeetingRecording else { return present(failed) }
 
         let cancellation = CaptureStartCancellation(screenIsLocked: screenIsLocked)
         guard prompt.automatic else {
             // The user asked for this one, so it is theirs to stop as well.
-            Task { _ = await actions.startMeetingRecording(cancellation: cancellation) }
+            let isRetry = prompt.startFailed
+            if isRetry { retryingStart = true }
+            Task {
+                let url = await actions.startMeetingRecording(cancellation: cancellation)
+                guard isRetry else { return }
+                retryingStart = false
+                if url != nil { markRecordingUsed() }
+                presentWaitingMeeting()
+            }
             return
         }
         guard let meetingID = meetings[appID]?.id else { return }
