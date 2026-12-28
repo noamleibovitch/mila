@@ -181,6 +181,9 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// The recording Auto started and may stop. No longer set once the user
     /// chose to keep it.
     private var automaticRecording: (app: MeetingDetector.App, url: URL)?
+    /// Lock or sleep will stop this recording through the app delegate.
+    /// Returning before that stop starts must leave the next Ask prompt due.
+    private var recordingAwaitingSystemStop: URL?
 
     /// The prompt on screen, if any. Never more than one. Not `@Published`:
     /// this object is an App-level `@StateObject`, and only the card's own view
@@ -233,9 +236,13 @@ final class MeetingPromptCoordinator: ObservableObject {
                 .sink { [weak self] _ in if let self { handler(self) } }
                 .store(in: &subscriptions)
         }
-        observe(Notification.Name("com.apple.screenIsLocked"), in: lockNotifications) { $0.userLeft() }
+        observe(Notification.Name("com.apple.screenIsLocked"), in: lockNotifications) {
+            $0.userLeft(willStopRecording: true)
+        }
         observe(Notification.Name("com.apple.screenIsUnlocked"), in: lockNotifications) { $0.userMayBeBack() }
-        observe(NSWorkspace.willSleepNotification, in: sleepNotifications) { $0.userLeft() }
+        observe(NSWorkspace.willSleepNotification, in: sleepNotifications) {
+            $0.userLeft(willStopRecording: true)
+        }
         observe(NSWorkspace.didWakeNotification, in: sleepNotifications) { $0.userMayBeBack() }
         observe(NSWorkspace.sessionDidResignActiveNotification, in: sleepNotifications) { $0.userLeft() }
         observe(NSWorkspace.sessionDidBecomeActiveNotification, in: sleepNotifications) { $0.userMayBeBack() }
@@ -250,6 +257,7 @@ final class MeetingPromptCoordinator: ObservableObject {
         cancelAutomaticStart()
         meetings.removeAll()
         automaticRecording = nil
+        recordingAwaitingSystemStop = nil
         if !headless { detector.stop() }
     }
 
@@ -319,6 +327,7 @@ final class MeetingPromptCoordinator: ObservableObject {
     private func recordingChanged() {
         let url = actions.meetingRecordingURL
         if automaticRecording?.url != url { automaticRecording = nil }
+        if recordingAwaitingSystemStop != url { recordingAwaitingSystemStop = nil }
         noteRecording()
         if let prompt = card?.prompt {
             switch prompt.kind {
@@ -341,7 +350,8 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// a call it wasn't meant for: that one is asked about when it is over.
     /// While the user is away this waits (`userLeft`).
     private func noteRecording() {
-        guard actions.meetingRecordingURL != nil, !actions.isStoppingRecording, userIsHere else { return }
+        guard let url = actions.meetingRecordingURL, url != recordingAwaitingSystemStop,
+              !actions.isStoppingRecording, userIsHere else { return }
         let automatic = automaticRecording != nil || pendingStart?.automatic == true
         for index in meetings.indices {
             meetings[index].mustAsk = true
@@ -389,8 +399,11 @@ final class MeetingPromptCoordinator: ObservableObject {
     /// it can arrive after the last tick of a countdown.
     private var userIsHere: Bool { !away && !screenIsLocked() }
 
-    private func userLeft() {
+    private func userLeft(willStopRecording: Bool = false) {
         away = true
+        if willStopRecording, let url = automaticRecording?.url, url == actions.meetingRecordingURL {
+            recordingAwaitingSystemStop = url
+        }
         for index in meetings.indices {
             meetings[index].mustAsk = true
             // Mila stops recording when the screen is locked or the Mac sleeps.

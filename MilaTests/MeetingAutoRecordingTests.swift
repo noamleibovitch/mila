@@ -1104,29 +1104,31 @@ final class MeetingAutoRecordingTests: XCTestCase {
     /// Mila stops recording when the screen is locked or the Mac sleeps. The
     /// call goes on, and the user counts on Auto for it.
     func test_a_call_auto_was_recording_is_asked_about_when_the_user_is_back() async throws {
+        enum StopPhase: CaseIterable { case waiting, saving, saved }
         for way in [Away.locked, .asleep] {
-            for savedBeforeTheReturn in [true, false] {
+            for phase in StopPhase.allCases {
                 startOver()
                 _ = try await recordAutomatically()
                 await leave(way)
-                if savedBeforeTheReturn {
+                switch phase {
+                case .saved:
                     recorder.endRecording()
                     await settle()
                     XCTAssertNil(shown, "\(way)")
                     await comeBack(way)
-                } else {
-                    recorder.isStoppingRecording = true
+                case .waiting, .saving:
+                    recorder.isStoppingRecording = phase == .saving
                     await comeBack(way)
-                    XCTAssertNil(shown, "\(way)")
+                    XCTAssertNil(shown, "\(way), \(phase): the recording still exists")
                     recorder.isStoppingRecording = false
                     recorder.endRecording()
                     await settle()
                 }
-                XCTAssertEqual(shown?.kind, .start, "\(way), \(savedBeforeTheReturn)")
-                XCTAssertEqual(shown?.automatic, false, "\(way), \(savedBeforeTheReturn)")
+                XCTAssertEqual(shown?.kind, .start, "\(way), \(phase)")
+                XCTAssertEqual(shown?.automatic, false, "\(way), \(phase)")
                 runOut()
                 await settle()
-                XCTAssertEqual(recorder.starts, 1, "\(way), \(savedBeforeTheReturn)")
+                XCTAssertEqual(recorder.starts, 1, "\(way), \(phase)")
             }
         }
 
