@@ -11,7 +11,6 @@ struct ContentView: View {
     @EnvironmentObject private var session: RecordingSession
     @EnvironmentObject private var dictation: DictationController
     @EnvironmentObject private var modelManager: ModelManager
-    @EnvironmentObject private var languageSettings: RecordingLanguageSettings
     @EnvironmentObject private var postRecording: PostRecordingCoordinator
     @EnvironmentObject private var llmSettings: LLMSettings
     @EnvironmentObject private var liveAISettings: LiveAISettings
@@ -104,16 +103,11 @@ struct ContentView: View {
                 ToolbarItem(placement: .primaryAction) {
                     InputDevicePickerToolbarItem()
                 }
-                // The language picker affects which whisper model the
-                // NEXT transcription uses. Changing it mid-recording
-                // doesn't switch models live and silently confuses
-                // users who think they can flip languages on the fly.
-                // Hide it during a recording — the input device
-                // picker stays because swapping mics mid-call is a
-                // legitimate operation.
-                if !actions.isRecording {
+                // A live recording already has its model. A deferred one
+                // can still change language until the user presses Stop.
+                if !actions.isRecording || actions.deferredLanguage != nil {
                     ToolbarItem(placement: .primaryAction) {
-                        LanguagePickerToolbarItem()
+                        LanguagePickerToolbarItem(captureEpoch: actions.isRecording ? session.captureEpoch : nil)
                     }
                 }
             }
@@ -784,15 +778,29 @@ private struct InputDevicePickerToolbarItem: View {
     }
 }
 
-/// Toolbar dropdown that picks the language used for the next voice memo /
-/// app-audio recording. Shows the flag of the active language as the menu
-/// label so it stays scannable even when the toolbar is narrow.
 private struct LanguagePickerToolbarItem: View {
     @EnvironmentObject private var languageSettings: RecordingLanguageSettings
+    @EnvironmentObject private var actions: QuickActionsController
+    let captureEpoch: Int?
 
     var body: some View {
-        Menu {
-            Picker("Recording language", selection: $languageSettings.current) {
+        let selection = Binding<RecordingLanguage>(
+            get: { actions.deferredLanguage ?? languageSettings.current },
+            set: { language in
+                if let captureEpoch {
+                    actions.selectDeferredLanguage(language, for: captureEpoch)
+                } else if !actions.isRecording, !actions.isStartingRecording, !actions.isStoppingRecording {
+                    languageSettings.current = language
+                }
+            }
+        )
+        let language = selection.wrappedValue
+        return Menu {
+            if captureEpoch != nil {
+                Text("This recording only • Default: \(languageSettings.current.displayName)")
+                Divider()
+            }
+            Picker("Recording language", selection: selection) {
                 ForEach(RecordingLanguage.allCases) { lang in
                     Text("\(lang.flagEmoji)  \(lang.displayName)")
                         .tag(lang)
@@ -802,9 +810,9 @@ private struct LanguagePickerToolbarItem: View {
             .labelsHidden()
         } label: {
             HStack(spacing: 6) {
-                Text(languageSettings.current.flagEmoji)
+                Text(language.flagEmoji)
                     .font(.system(size: 16))
-                Text(languageSettings.current.displayName)
+                Text(language.displayName)
                     .font(.callout.weight(.medium))
             }
             // Breathing room so the flag/label aren't flush against the
@@ -815,14 +823,22 @@ private struct LanguagePickerToolbarItem: View {
         .menuStyle(.borderlessButton)
         // Locked by a configuration profile (issue #360): still shows the
         // language, but can't be changed here.
-        .disabled(languageSettings.isManaged(.recordingLanguage))
+        .disabled(actions.isStartingRecording || actions.isStoppingRecording
+                  || languageSettings.isManaged(.recordingLanguage))
+        .accessibilityIdentifier("recording.language")
+        .accessibilityLabel(captureEpoch != nil
+                             ? "Transcription language for this recording, \(language.displayName)"
+                             : "Default recording language, \(language.displayName)")
         .help(helpText)
     }
 
     private var helpText: String {
-        languageSettings.isManaged(.recordingLanguage)
-            ? "Language used for new recordings — \(ManagedSettings.note.lowercased())"
+        let description = captureEpoch != nil
+            ? "Transcription language for this recording only"
             : "Language used for new voice memos and app-audio recordings"
+        return languageSettings.isManaged(.recordingLanguage)
+            ? "\(description) — \(ManagedSettings.note.lowercased())"
+            : description
     }
 }
 

@@ -102,6 +102,72 @@ final class QuickActionsControllerTests: XCTestCase {
         await controller.discardFakeRecordingForTesting()
     }
 
+    // MARK: - Transcription language during deferred capture
+
+    func test_deferred_language_applies_to_this_recording_only() async throws {
+        try FileManager.default.createDirectory(at: store.recordingsDirectory, withIntermediateDirectories: true)
+        try TestSupport.installFakeModel(into: manager, model: .openaiTurbo)
+        let settings = LiveAISettings(defaults: languageDefaults)
+        settings.transcribeWhileRecording = false
+        controller.liveAISettings = settings
+        languageSettings.current = .hebrew
+        await stub.setDefaultCanned([TranscriptSegment(start: 0, end: 1, text: "English fixture")])
+        let url = store.freshAudioURL(suggestedName: "Language")
+        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
+        await controller.startFakeRecordingForTesting(outputURL: url)
+        let epoch = session.captureEpoch
+        XCTAssertEqual(controller.deferredLanguage, .hebrew)
+        await controller.pauseRecording()
+        XCTAssertTrue(controller.isPaused)
+        settings.transcribeWhileRecording = true // applies only to the next start
+        controller.selectDeferredLanguage(.english, for: epoch)
+        controller.resumeRecording()
+        XCTAssertEqual(controller.deferredLanguage, .english)
+        XCTAssertEqual(languageSettings.current, .hebrew)
+
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+        XCTAssertNil(controller.deferredLanguage)
+        XCTAssertEqual(savedRecording(for: url)?.language, "en")
+        let calls = await stub.transcribeCalls
+        XCTAssertEqual(calls.last?.language, "en")
+
+        settings.transcribeWhileRecording = false
+        await controller.startFakeRecordingForTesting(outputURL: store.freshAudioURL(suggestedName: "Next"))
+        XCTAssertEqual(controller.deferredLanguage, .hebrew)
+        controller.selectDeferredLanguage(.english, for: epoch)
+        XCTAssertEqual(controller.deferredLanguage, .hebrew, "A stale menu must not affect a new recording")
+        await controller.discardFakeRecordingForTesting()
+        XCTAssertNil(controller.deferredLanguage)
+    }
+
+    func test_live_recording_has_no_deferred_language() async {
+        // No injected settings means the live pipeline runs on every test host.
+        await controller.startFakeRecordingForTesting(outputURL: store.freshAudioURL(suggestedName: "Live"))
+        XCTAssertTrue(controller.recordingRunsLivePipeline)
+        controller.selectDeferredLanguage(.english, for: session.captureEpoch)
+        XCTAssertNil(controller.deferredLanguage)
+        XCTAssertEqual(languageSettings.current, .hebrew)
+        await controller.discardFakeRecordingForTesting()
+    }
+
+    func test_managed_language_cannot_be_overridden_for_deferred_capture() async {
+        var managed = ManagedSettings.empty
+        managed.recordingLanguage = .english
+        let locked = QuickActionsController(
+            session: session, store: store, transcription: service,
+            languageSettings: RecordingLanguageSettings(defaults: languageDefaults, managed: managed),
+            postRecording: controller.postRecording)
+        let settings = LiveAISettings(defaults: languageDefaults)
+        settings.transcribeWhileRecording = false
+        locked.liveAISettings = settings
+        await locked.startFakeRecordingForTesting(outputURL: store.freshAudioURL(suggestedName: "Managed"))
+        locked.selectDeferredLanguage(.hebrew, for: session.captureEpoch)
+        XCTAssertEqual(locked.deferredLanguage, .english)
+        await locked.discardFakeRecordingForTesting()
+    }
+
     // MARK: - Pause / resume
 
     /// Pause and resume drive the session state through the controller.

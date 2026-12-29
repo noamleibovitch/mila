@@ -618,7 +618,7 @@ struct MilaApp: App {
                                                .flatMap { try? SileroVAD(modelPath: $0) }
                                        })
         let session = RecordingSession()
-        let langSettings = RecordingLanguageSettings(defaults: recordingInputsDefaults ?? .standard,
+        let langSettings = RecordingLanguageSettings(defaults: recordingInputsDefaults ?? fixtureDefaults ?? .standard,
                                                      managed: managedSettings)
         let audioSettings = AudioInputSettings()
         // The WAV fixture opens Audio Settings to change the auto-save
