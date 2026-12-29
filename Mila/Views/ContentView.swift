@@ -811,6 +811,9 @@ private struct LanguagePickerToolbarItem: View {
         let ready = manager.isInstalled(model)
         let language = actions.deferredLanguage ?? languageSettings.current
         let name = automatic ? "Auto" : language.displayName
+        // An SF Symbol inside this macOS Menu replaces its accessibility
+        // title with the globe and the symbol name. Keep a text-only label.
+        let indicator = automatic && !ready ? (downloading ? " ↓" : " ⚠︎") : ""
         let selection = Binding<RecordingLanguage?>(
             get: { automatic ? nil : language },
             set: { choose($0) }
@@ -844,11 +847,8 @@ private struct LanguagePickerToolbarItem: View {
             HStack(spacing: 6) {
                 Text(automatic ? "🌐" : language.flagEmoji)
                     .font(.system(size: 16))
-                Text(name)
+                Text(name + indicator)
                     .font(.callout.weight(.medium))
-                if automatic && !ready {
-                    Image(systemName: downloading ? "arrow.down.circle" : "exclamationmark.triangle")
-                }
             }
             // Breathing room so the flag/label aren't flush against the
             // borderless menu's rounded capsule edges (matches the input
@@ -879,6 +879,12 @@ private struct LanguagePickerToolbarItem: View {
 
     private var helpText: String {
         if automatic {
+            if manager.downloads[WhisperModel.languageDetector.name] != nil {
+                return "Downloading the language detector. View progress or cancel in Settings → Models."
+            }
+            if !manager.isInstalled(.languageDetector) {
+                return "Select Auto to download the language detector, or choose Hebrew or English."
+            }
             return "Auto checks for Hebrew or English on this Mac after Stop. Manage the 148 MB detector in Settings → Models."
         }
         let description = captureEpoch != nil
