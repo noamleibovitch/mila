@@ -53,18 +53,24 @@ final class BatchOnlyRecordingUITests: XCTestCase {
         let language = element(application, "recording.language")
         XCTAssertTrue(language.waitForExistence(timeout: 10))
         XCTAssertTrue(language.isEnabled)
+        assertLanguage("Transcription language for this recording, Hebrew", in: language)
         language.click()
+        // A substring search also matches the app menu's English Dictation command.
         let english = application.menuItems.matching(NSPredicate(
-            format: "label CONTAINS %@ OR title CONTAINS %@", "English", "English")).firstMatch
+            format: "title BEGINSWITH %@ AND title ENDSWITH %@", "🇬🇧", "English")).firstMatch
         XCTAssertTrue(english.waitForExistence(timeout: 5))
         english.click()
-        assertLanguage("English", in: language)
+        assertLanguage("Transcription language for this recording, English", in: language)
+        let selection = XCTAttachment(screenshot: application.screenshot())
+        selection.name = "English selected for this recording"
+        selection.lifetime = .keepAlways
+        add(selection)
         stop.click()
 
         let title = element(application, "detail.title.label")
         XCTAssertTrue(title.waitForExistence(timeout: 60), "Auto-save must open the saved recording")
         XCTAssertFalse(application.staticTexts["Name this recording"].exists)
-        assertLanguage("Hebrew", in: language)
+        assertLanguage("Default recording language, Hebrew", in: language)
         let transcript = application.staticTexts.matching(NSPredicate(
             format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", "account", "account")).firstMatch
         XCTAssertTrue(transcript.waitForExistence(timeout: 180),
@@ -89,7 +95,7 @@ final class BatchOnlyRecordingUITests: XCTestCase {
 
     private func assertLanguage(_ name: String, in picker: XCUIElement) {
         let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            picker.exists && picker.label.contains(name)
+            picker.exists && picker.title == name
         }, object: picker)
         XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed,
                        "Expected the recording language picker to show \(name)")
