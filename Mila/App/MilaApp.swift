@@ -503,7 +503,7 @@ struct MilaApp: App {
                                                .flatMap { try? SileroVAD(modelPath: $0) }
                                        })
         let session = RecordingSession()
-        let langSettings = RecordingLanguageSettings(managed: managedSettings)
+        let langSettings = RecordingLanguageSettings(defaults: fixtureDefaults ?? .standard, managed: managedSettings)
         let audioSettings = AudioInputSettings()
         // The WAV fixture opens Audio Settings to change the auto-save
         // preference. Its level meter must never open a real microphone.

@@ -526,7 +526,11 @@ struct RecordingDetailView: View {
                     // pinned globally still says "Transcribing with
                     // ivrit-ai…" while actually running OpenAI Turbo,
                     // which was the bug reported.
-                    Text("Transcribing with \(activeTranscriptionModelName)…")
+                    if let language = RecordingLanguage(rawValue: recording.language) {
+                        Text("Transcribing in \(language.displayName) with \(activeTranscriptionModelName)…")
+                    } else {
+                        Text("Transcribing with \(activeTranscriptionModelName)…")
+                    }
                 }
                 .progressViewStyle(.linear)
                 .frame(maxWidth: 360)

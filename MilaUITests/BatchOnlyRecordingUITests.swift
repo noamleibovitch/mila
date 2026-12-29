@@ -49,11 +49,22 @@ final class BatchOnlyRecordingUITests: XCTestCase {
                        "Batch-only capture must offer an enabled Stop without a live transcript")
         XCTAssertFalse(element(application, "liveTranscript.segment").exists)
         XCTAssertFalse(element(application, "home.record.preparing.spinner").exists)
+        // Start from Hebrew to prove the selection actually overrides the default.
+        let language = element(application, "recording.language")
+        XCTAssertTrue(language.waitForExistence(timeout: 10))
+        XCTAssertTrue(language.isEnabled)
+        language.click()
+        let english = application.menuItems.matching(NSPredicate(
+            format: "label CONTAINS %@ OR title CONTAINS %@", "English", "English")).firstMatch
+        XCTAssertTrue(english.waitForExistence(timeout: 5))
+        english.click()
+        assertLanguage("English", in: language)
         stop.click()
 
         let title = element(application, "detail.title.label")
         XCTAssertTrue(title.waitForExistence(timeout: 60), "Auto-save must open the saved recording")
         XCTAssertFalse(application.staticTexts["Name this recording"].exists)
+        assertLanguage("Hebrew", in: language)
         let transcript = application.staticTexts.matching(NSPredicate(
             format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", "account", "account")).firstMatch
         XCTAssertTrue(transcript.waitForExistence(timeout: 180),
@@ -76,10 +87,18 @@ final class BatchOnlyRecordingUITests: XCTestCase {
                       "Reopening must retain the batch transcript")
     }
 
+    private func assertLanguage(_ name: String, in picker: XCUIElement) {
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            picker.exists && picker.label.contains(name)
+        }, object: picker)
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed,
+                       "Expected the recording language picker to show \(name)")
+    }
+
     private func launch(wav: String? = nil, tiny: String) -> XCUIApplication {
         let application = XCUIApplication()
         application.launchArguments = [
-            "--uitests", "--ui-test-clean-store", "--ui-test-recording-lang-en",
+            "--uitests", "--ui-test-clean-store", "--ui-test-recording-lang-he",
             "--ui-test-batch-recording",
             "--ui-test-auto-save-suite=\(suiteID.uuidString)",
             "--ui-test-tiny-model-path=\(tiny)",

@@ -71,7 +71,12 @@ final class QuickActionsController: ObservableObject {
     /// exceeds this threshold. See `shouldRediarize(liveSpeakerCount:)`.
     static let maxLiveSpeakersToSkipRediarize = 3
 
-    @Published private(set) var activeJob: ActiveJob = .none
+    @Published private(set) var activeJob: ActiveJob = .none {
+        didSet {
+            // Includes abandoned starts, failed stops and discarded recordings.
+            if activeJob == .none, batchLanguage != nil { batchLanguage = nil }
+        }
+    }
     private(set) var captureStartInFlight = false
     @Published private(set) var availableApps: [SCRunningApplication] = []
     @Published var isAppPickerShown = false
@@ -261,6 +266,22 @@ final class QuickActionsController: ObservableObject {
     /// writes happen only on a change, so this publishes at most twice per
     /// start and usually not at all, well clear of the App-level churn rule.
     @Published private(set) var recordingRunsLivePipeline = false
+
+    /// Batch recordings pick their model after Stop. Keep this choice local
+    /// to the capture so it cannot change an import or the next recording.
+    @Published private var batchLanguage: RecordingLanguage?
+
+    var deferredLanguage: RecordingLanguage? {
+        guard isRecording, !recordingRunsLivePipeline, !isStoppingRecording else { return nil }
+        return batchLanguage
+    }
+
+    func selectDeferredLanguage(_ language: RecordingLanguage, for captureEpoch: Int) {
+        // A menu can outlive its recording (e.g. a meeting ends automatically).
+        guard deferredLanguage != nil, session.captureEpoch == captureEpoch,
+              !languageSettings.isManaged(.recordingLanguage) else { return }
+        batchLanguage = language
+    }
 
     /// True while `stopRecording` OWNS THE LIVE SINGLETONS
     /// (`liveTranscriber` / `liveDiarizer` / `liveAISession`): from just
@@ -686,6 +707,9 @@ final class QuickActionsController: ObservableObject {
         // the live transcript and speaker names of a recording whose pipeline
         // did run. In the app the settings are always injected.
         let runsLivePipeline = liveAISettings?.runsLivePipeline ?? true
+        if !runsLivePipeline {
+            batchLanguage = languageSettings.current
+        }
         if recordingRunsLivePipeline != runsLivePipeline {
             recordingRunsLivePipeline = runsLivePipeline
         }
@@ -1337,6 +1361,9 @@ final class QuickActionsController: ObservableObject {
             quickActionsLog.log("stopRecording ignored — a stop is already in progress")
             return
         }
+        // Freeze the choice before closing the WAV suspends and the
+        // toolbar reverts to editing the default for future recordings.
+        let recordingLanguage = deferredLanguage ?? languageSettings.current
         // Cleared where `activeJob` is released below — the point a new
         // recording may start — not by a `defer`: the live-pipeline drain
         // after that must not hold record starts off (issue #356).
@@ -1582,7 +1609,7 @@ final class QuickActionsController: ObservableObject {
             source: source,
             audioFileName: outputURL.lastPathComponent,
             status: initialStatus,
-            language: languageSettings.current.rawValue,
+            language: recordingLanguage.rawValue,
             segments: initialTranscriptSegments,
             fullText: initialTranscriptSegments.map(\.text).joined(separator: " "),
             folder: chosenFolder,
