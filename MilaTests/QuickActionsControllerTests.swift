@@ -165,7 +165,11 @@ final class QuickActionsControllerTests: XCTestCase {
 
     func test_auto_resolves_before_remote_routing_and_stopped_detection_cannot_upload() async throws {
         let remote = LanguageRemote()
-        let settings = TestSupport.isolatedRemoteSettings(label: "AutoRoute")
+        // Switching to remote normally reads the user's Keychain. Supply a
+        // test-only token in memory so even this stub never prompts for it.
+        var managed = ManagedSettings.empty
+        managed.apiKey = "fixture-only"
+        let settings = RemoteTranscriptionSettings(defaults: languageDefaults, managed: managed)
         settings.endpoint = "https://example.invalid/v1"
         settings.model = "hebrew"
         settings.englishModel = "english"
