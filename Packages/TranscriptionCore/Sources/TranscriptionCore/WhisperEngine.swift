@@ -229,6 +229,40 @@ public actor WhisperEngine {
         #endif
     }
 
+    /// Score one speech excerpt using a dedicated multilingual detector.
+    /// Keep the context isolated on the same executor as normal inference.
+    public func languageScores(samples: consuming [Float]) throws -> [String: Float] {
+        try Task.checkCancellation()
+        guard let ctx, whisper_is_multilingual(ctx) != 0 else {
+            throw Error.modelLoadFailed("A multilingual detector is required")
+        }
+        guard !samples.isEmpty, samples.count <= Int(30 * WhisperAudioFormat.sampleRate) else {
+            return [:]
+        }
+        Self.normalize(&samples)
+        guard Self.peakMagnitude(samples) > 0 else { return [:] }
+        let threads: Int32 = 4
+        let result = samples.withUnsafeBufferPointer { buffer in
+            whisper_pcm_to_mel(ctx, buffer.baseAddress, Int32(buffer.count), threads)
+        }
+        guard result == 0 else { throw Error.transcribeFailed(result) }
+        try Task.checkCancellation()
+        var scores = [Float](repeating: 0, count: Int(whisper_lang_max_id()) + 1)
+        let winner = scores.withUnsafeMutableBufferPointer { buffer in
+            whisper_lang_auto_detect(ctx, 0, threads, buffer.baseAddress)
+        }
+        guard winner >= 0 else { throw Error.transcribeFailed(winner) }
+        try Task.checkCancellation()
+        var resultByLanguage: [String: Float] = [:]
+        for (id, score) in scores.enumerated() {
+            guard score.isFinite, (0...1).contains(score) else { return [:] }
+            if let name = whisper_lang_str(Int32(id)) {
+                resultByLanguage[String(cString: name)] = score
+            }
+        }
+        return resultByLanguage
+    }
+
     /// Synchronous transcription of a complete sample buffer.
     /// `progress` is invoked with values in `0...1` from inside the C callback.
     ///
