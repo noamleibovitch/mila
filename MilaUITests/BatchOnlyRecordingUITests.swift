@@ -26,6 +26,14 @@ final class BatchOnlyRecordingUITests: XCTestCase {
     }
 
     func test_batch_only_saves_and_reopens_fixture_transcript() throws {
+        try verifyBatchTranscript(automatic: false)
+    }
+
+    func test_auto_detects_english_after_stop_and_reopens_fixture_transcript() throws {
+        try verifyBatchTranscript(automatic: true)
+    }
+
+    private func verifyBatchTranscript(automatic: Bool) throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["MILA_BATCH_UI_E2E"] == "1",
                           "Requires an unlocked Mac and local synthetic WAV/tiny model fixtures.")
         let wav = try fixturePath("MILA_FIXTURE_WAV_PATH")
@@ -56,13 +64,20 @@ final class BatchOnlyRecordingUITests: XCTestCase {
         assertLanguage("Transcription language for this recording, Hebrew", in: language)
         language.click()
         // A substring search also matches the app menu's English Dictation command.
-        let english = application.menuItems.matching(NSPredicate(
-            format: "title BEGINSWITH %@ AND title ENDSWITH %@", "🇬🇧", "English")).firstMatch
-        XCTAssertTrue(english.waitForExistence(timeout: 5))
-        english.click()
-        assertLanguage("Transcription language for this recording, English", in: language)
+        let item = application.menuItems.matching(NSPredicate(
+            format: "title BEGINSWITH %@ AND title CONTAINS %@", automatic ? "🌐" : "🇬🇧",
+            automatic ? "Auto (Hebrew/English)" : "English")).firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        item.click()
+        if automatic {
+            let download = application.buttons["Download and Use Auto"].firstMatch
+            XCTAssertTrue(download.waitForExistence(timeout: 10))
+            download.click()
+        }
+        let choice = automatic ? "Auto" : "English"
+        assertLanguage("Transcription language for this recording, \(choice)", in: language)
         let selection = XCTAttachment(screenshot: application.windows.firstMatch.screenshot())
-        selection.name = "English selected for this recording"
+        selection.name = "\(choice) selected for this recording"
         selection.lifetime = .keepAlways
         add(selection)
         stop.click()

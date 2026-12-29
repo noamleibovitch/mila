@@ -245,21 +245,30 @@ private struct RecordingContextMenu: ViewModifier {
                     transcription.deferTranscription(of: recording.id)
                 }
             }
-            Button("Re-transcribe (\(currentLang.flagEmoji) \(currentLang.displayName))") {
-                // Route through the live-store chokepoint (same as the
-                // language-switch action) so we never enqueue a stale snapshot
-                // whose `.wav` a since-run compression already deleted.
-                guard store.admitLibraryInput(context),
-                      !isBusy,
-                      let prepared = store.prepareForRetranscription(id: recording.id)
-                else { return }
-                transcription.enqueue(prepared, isRetranscription: true)
+            if recording.needsLanguage {
+                ForEach(RecordingLanguage.allCases) { language in
+                    Button("Transcribe in \(language.displayName)") {
+                        retranscribe(recording, in: language, context: context)
+                    }
+                    .disabled(isBusy)
+                }
+            } else {
+                Button("Re-transcribe (\(currentLang.flagEmoji) \(currentLang.displayName))") {
+                    // Route through the live-store chokepoint (same as the
+                    // language-switch action) so we never enqueue a stale snapshot
+                    // whose `.wav` a since-run compression already deleted.
+                    guard store.admitLibraryInput(context),
+                          !isBusy,
+                          let prepared = store.prepareForRetranscription(id: recording.id)
+                    else { return }
+                    transcription.enqueue(prepared, isRetranscription: true)
+                }
+                .disabled(isBusy)
+                Button("Re-transcribe in \(currentLang.other.flagEmoji) \(currentLang.other.displayName)") {
+                    retranscribe(recording, in: currentLang.other, context: context)
+                }
+                .disabled(isBusy)
             }
-            .disabled(isBusy)
-            Button("Re-transcribe in \(currentLang.other.flagEmoji) \(currentLang.other.displayName)") {
-                retranscribe(recording, in: currentLang.other, context: context)
-            }
-            .disabled(isBusy)
             if llm.isConfigured {
                 Divider()
                 Button("Send to \(llm.tool.displayName)…") {

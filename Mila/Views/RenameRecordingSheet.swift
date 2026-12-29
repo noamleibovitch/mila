@@ -679,6 +679,10 @@ private struct RenameTranscriptionStatusRow: View {
         if transcription.stoppingRecordingID == recordingID {
             return "Stopping…"
         }
+        if transcription.detectingLanguageID == recordingID { return "Detecting language…" }
+        if status == .failed, store.recordings.first(where: { $0.id == recordingID })?.needsLanguage == true {
+            return "Audio saved. Open the recording to choose a language."
+        }
         if transcription.activeRecordingID == recordingID {
             let pct = Int(transcription.progress * 100)
             return "Transcribing… \(pct)%"

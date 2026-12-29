@@ -7,14 +7,8 @@ import Combine
 /// digging into Settings.
 ///
 /// Persisted to `UserDefaults` so the choice sticks across launches.
-/// The language is always an explicit choice — there is deliberately no
-/// auto-detect option. Detection sounds free but isn't: it can only be as good
-/// as the model behind it, and the model itself is picked *from* this setting
-/// (Hebrew → the ivrit.ai finetune, English → the multilingual one, and the
-/// same split for a remote endpoint's two model ids). "Let the model decide"
-/// therefore meant "guess which specialist to ask before knowing the
-/// language", which produced worse transcripts than simply saying which
-/// language you're about to speak. Legacy `"auto"` values are read as Hebrew.
+/// Live capture and imports always use a concrete language. Deferred
+/// recordings can opt in to a separate detection pass after Stop.
 enum RecordingLanguage: String, CaseIterable, Identifiable, Codable {
     case hebrew = "he"
     case english = "en"
@@ -71,6 +65,18 @@ enum RecordingLanguage: String, CaseIterable, Identifiable, Codable {
 final class RecordingLanguageSettings: ObservableObject {
     @Published private var storedCurrent: RecordingLanguage
 
+    private static let detectionKey = "recording.detectLanguageAfterStop"
+    @Published private var storedDetection: Bool
+
+    var detectAfterStop: Bool {
+        get { storedDetection && !isManaged(.recordingLanguage) }
+        set {
+            guard !isManaged(.recordingLanguage), newValue != storedDetection else { return }
+            storedDetection = newValue
+            defaults.set(newValue, forKey: Self.detectionKey)
+        }
+    }
+
     /// Language to use for the next voice memo / app-audio recording.
     ///
     /// When a configuration profile locks it (`ManagedSettings`), every write
@@ -99,6 +105,7 @@ final class RecordingLanguageSettings: ObservableObject {
     init(defaults: UserDefaults = .standard, managed: ManagedSettings = .empty) {
         self.defaults = defaults
         self.managed = managed
+        storedDetection = defaults.bool(forKey: Self.detectionKey)
         let raw = defaults.string(forKey: Self.key)
         if let forced = managed.recordingLanguage {
             // The user's stored choice stays in `defaults` untouched, so

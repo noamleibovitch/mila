@@ -46,6 +46,9 @@ private let serviceLog = Logger(subsystem: "io.island.whisper.IslandWhisper", ca
 @MainActor
 final class TranscriptionService: ObservableObject {
     @Published private(set) var activeRecordingID: UUID?
+    @Published private(set) var detectingLanguageID: UUID?
+    private let managedLanguage: RecordingLanguage?
+    var detectLanguage: (@Sendable ([Float], @escaping @Sendable () -> Bool) async throws -> RecordingLanguage)?
     @Published private(set) var pendingIDs: [UUID] = []
 
     /// The in-flight run the user has asked to stop ("Stop Transcribing")
@@ -346,12 +349,14 @@ final class TranscriptionService: ObservableObject {
          modelManager: ModelManager,
          diarizationSettings: DiarizationSettings,
          remoteSettings: RemoteTranscriptionSettings? = nil,
+         managedLanguage: RecordingLanguage? = nil,
          speechChunking: SpeechChunkingSettings? = nil,
          speechDetector: @escaping () -> (any SpeechDetecting)? = { nil },
          engine: any TranscribingEngine = WhisperEngine(),
          remoteEngine: (any RemoteTranscribing)? = nil) {
         self.store = store
         self.modelManager = modelManager
+        self.managedLanguage = managedLanguage
         self.diarizationSettings = diarizationSettings
         self.speechChunking = speechChunking
         self.makeSpeechDetector = speechDetector
@@ -1733,12 +1738,73 @@ final class TranscriptionService: ObservableObject {
         return current == url ? nil : current
     }
 
+    private typealias LoadedAudio = (samples: [Float], peak: Float, url: URL)
+
+    /// The FIFO worker owns this ID throughout detection. A stop or requeue
+    /// invalidates its cancellation token until the worker has unwound.
+    private func resolveLanguage(for row: Recording) async -> (RecordingLanguage, LoadedAudio?)? {
+        let id = row.id
+        let cancelled: @Sendable () -> Bool = { [cancellation] in cancellation.contains(id) }
+        func stillPending() -> Bool {
+            !cancelled() && store.recordings.contains {
+                $0.id == id && $0.needsLanguage && !$0.isTrashed && !$0.isTranscriptionDeferred
+            }
+        }
+        guard stillPending() else { return nil }
+        activeRecordingID = id
+        detectingLanguageID = id
+        progress = 0
+        defer {
+            detectingLanguageID = nil
+            activeRecordingID = nil
+        }
+        do {
+            var loaded: LoadedAudio?
+            let language: RecordingLanguage
+            if let managedLanguage {
+                language = managedLanguage
+            } else {
+                let audio = try await loadAudio(of: row, isCancelled: cancelled)
+                guard stillPending() else { return nil }
+                loaded = audio
+                if let detectLanguage {
+                    language = try await detectLanguage(audio.samples, cancelled)
+                } else {
+                    let model = WhisperModel.languageDetector
+                    let deadline = ContinuousClock.now + .seconds(120)
+                    while modelManager.downloads[model.name] != nil {
+                        guard stillPending() else { return nil }
+                        guard ContinuousClock.now < deadline else { throw RecordingLanguageDetector.Failure.timeout }
+                        try await Task.sleep(for: .milliseconds(200))
+                    }
+                    guard modelManager.isInstalled(model) else {
+                        if modelManager.lastDownloadErrors[model.name] != nil {
+                            throw RecordingLanguageDetector.Failure.download
+                        }
+                        throw RecordingLanguageDetector.Failure.missing
+                    }
+                    guard let vad = makeSpeechDetector() else { throw RecordingLanguageDetector.Failure.unavailable }
+                    language = try await RecordingLanguageDetector.detect(
+                        audio.samples, model: modelManager.url(for: model), vad: vad, cancelled: cancelled)
+                }
+            }
+            guard stillPending() else { return nil }
+            return (language, loaded)
+        } catch {
+            guard stillPending() else { return nil }
+            let failure = (error as? RecordingLanguageDetector.Failure) ?? .unavailable
+            markFailed(row, reason: failure.localizedDescription)
+            return nil
+        }
+    }
+
     private func process(_ recording: Recording) async {
         // Admission let this job past a dictation preload because it might go
         // to the remote backend (see `run`). A local one waits it out here,
         // before its snapshot and its `.running` flip, so the row reads
         // queued meanwhile and a Stop in that wait is caught just below
-        // (#434). Nothing suspends between this check and the backend choice
+        // (#434). Auto rechecks the backend after detection. Otherwise nothing
+        // suspends between this check and the backend choice
         // further down, so the job that skips the wait is the job that goes
         // remote; and being counted keeps a new preload from starting after it.
         if !remoteSettings.isActive {
@@ -1781,7 +1847,7 @@ final class TranscriptionService: ObservableObject {
         // previously-failed-empty recording nor a recovered re-run is dropped.
         // Captured before `fullText` is overwritten below. See issue #61 review.
         let wasRetranscribeEnqueue = retranscriptionIDs.remove(recording.id) != nil
-        let isFirstTranscription = !wasRetranscribeEnqueue
+        let isFirstTranscription = !wasRetranscribeEnqueue && !working.needsLanguage
             && working.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if working.isTrashed {
             serviceLog.log("""
@@ -1789,6 +1855,30 @@ final class TranscriptionService: ObservableObject {
                 (\(working.title, privacy: .private)): deleted before processing
                 """)
             return
+        }
+
+        var detectedAudio: LoadedAudio?
+        if working.needsLanguage {
+            let wasRemote = remoteSettings.isActive
+            func configurations() -> [RemoteTranscriptionConfig?] {
+                wasRemote ? RecordingLanguage.allCases.map { remoteSettings.currentConfig(for: $0.rawValue) } : []
+            }
+            let original = configurations()
+            guard let (language, audio) = await resolveLanguage(for: working),
+                  !cancellation.contains(recording.id),
+                  var live = store.recordings.first(where: { $0.id == recording.id }),
+                  !live.isTrashed, live.needsLanguage, !live.isTranscriptionDeferred else { return }
+            guard remoteSettings.isActive == wasRemote, configurations() == original else {
+                markFailed(live, reason: RecordingLanguageDetector.Failure.changed.localizedDescription)
+                return
+            }
+            live.language = language.rawValue
+            guard store.update(live) else {
+                markFailed(live, reason: "Could not save the transcription language. Check available storage and retry.")
+                return
+            }
+            working = live
+            detectedAudio = audio
         }
 
         // Resolve the backend up front. Remote skips the local-model gate
@@ -1934,7 +2024,13 @@ final class TranscriptionService: ObservableObject {
             // the old transcript in place. `working` always reflects the current
             // on-disk name. (Paired with the compress/re-transcribe guard in
             // `RecordingStore.compressRecordingAudio`.)
-            let (samples, peak, loadedURL) = try await loadAudio(of: working, isCancelled: isCancelled)
+            let audio: LoadedAudio
+            if let detectedAudio {
+                audio = detectedAudio
+            } else {
+                audio = try await loadAudio(of: working, isCancelled: isCancelled)
+            }
+            let (samples, peak, loadedURL) = audio
             // The load suspends, so the user has had time to act. A stop must
             // not go on to load the model, nor reach the too-short branch
             // below, which writes `.failed` and can auto-drop the recording

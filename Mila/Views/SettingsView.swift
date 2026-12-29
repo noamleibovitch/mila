@@ -945,6 +945,17 @@ private struct ModelsSettingsTab: View {
                     RemoteBackendSection(remote: remote)
                 }
 
+                Divider()
+                Text("Language detection after Stop").font(.headline)
+                Text("Auto checks for Hebrew or English on your Mac before local or remote transcription. Select Auto in the recording language menu to use it.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ModelRow(model: .languageDetector)
+                if remote.backend == .remote, let error = manager.lastDownloadErrors[WhisperModel.languageDetector.name] {
+                    Text(error).font(.callout).foregroundStyle(.secondary)
+                }
+
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1307,6 +1318,9 @@ private struct ModelRow: View {
             }
             Spacer()
             if let progress {
+                if model == .languageDetector {
+                    Button("Cancel") { manager.cancelDetectorDownload() }
+                }
                 ProgressView(value: progress).frame(width: 80)
                 Text("\(Int(progress * 100))%")
                     .font(.caption.monospacedDigit())
@@ -1357,6 +1371,9 @@ private struct ModelRow: View {
     /// that's the difference between promising ~2.9 GB and the ~4.0 GB a
     /// re-download actually costs.
     private var deleteConfirmationMessage: String {
+        if model == .languageDetector {
+            return "Auto will need another 148 MB download. You can still choose Hebrew or English manually."
+        }
         var total = model.sizeBytes
         if model.coreMLURL != nil { total += model.coreMLSizeBytes }
         return "This also removes the model's CoreML encoder. Using it again "
@@ -1365,7 +1382,7 @@ private struct ModelRow: View {
 
     private func byteCountString(_ bytes: Int64) -> String {
         let f = ByteCountFormatter()
-        f.countStyle = .binary
+        f.countStyle = model == .languageDetector ? .decimal : .binary
         f.allowedUnits = [.useGB, .useMB]
         return f.string(fromByteCount: bytes)
     }

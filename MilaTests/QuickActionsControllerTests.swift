@@ -104,6 +104,108 @@ final class QuickActionsControllerTests: XCTestCase {
 
     // MARK: - Transcription language during deferred capture
 
+    func test_auto_uses_the_whole_voiced_timeline_and_abstains_on_ambiguous_audio() throws {
+        let he: [String: Float] = ["he": 0.95, "en": 0.04]
+        let en: [String: Float] = ["en": 0.9, "fr": 0.08]
+        let other: [String: Float] = ["es": 0.94, "he": 0.04]
+        XCTAssertEqual(try RecordingLanguageDetector.decide([he, en, en, en]), .english)
+        XCTAssertEqual(try RecordingLanguageDetector.decide([en, he, he, he]), .hebrew)
+        XCTAssertThrowsError(try RecordingLanguageDetector.decide([he, en]))
+        XCTAssertThrowsError(try RecordingLanguageDetector.decide([other, other, he]))
+        XCTAssertThrowsError(try RecordingLanguageDetector.decide([["en": 0.65, "he": 0.34]]))
+        XCTAssertThrowsError(try RecordingLanguageDetector.windows(speech: [], rate: 10))
+        XCTAssertThrowsError(try RecordingLanguageDetector.windows(speech: [0..<9], rate: 10))
+        let short = try RecordingLanguageDetector.windows(speech: [5..<35, 90..<117], rate: 10)
+        XCTAssertEqual(short, [[5..<35, 90..<117]])
+        let long = try RecordingLanguageDetector.windows(speech: [0..<600, 900..<1500], rate: 10)
+        XCTAssertEqual(long.count, 10)
+        XCTAssertEqual(long.first, [30..<90])
+        XCTAssertEqual(long.last, [1410..<1470])
+        XCTAssertFalse(WhisperModel.all.contains(.languageDetector))
+    }
+
+    func test_auto_preserves_audio_and_accepts_a_manual_choice_after_reopen() async throws {
+        let settings = LiveAISettings(defaults: languageDefaults)
+        settings.transcribeWhileRecording = false
+        controller.liveAISettings = settings
+        let url = store.freshAudioURL(suggestedName: "Unresolved")
+        try FileManager.default.createDirectory(at: store.recordingsDirectory, withIntermediateDirectories: true)
+        try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 1.5)
+        await controller.startFakeRecordingForTesting(outputURL: url)
+        controller.selectDeferredLanguage(nil, for: session.captureEpoch)
+        XCTAssertTrue(controller.detectAfterStop)
+        XCTAssertFalse(languageSettings.detectAfterStop)
+        await controller.stopRecording()
+        await controller.awaitFinalizeTails()
+        await service.waitForIdle()
+        let reloaded = RecordingStore(rootDirectory: tempRoot)
+        let saved = try XCTUnwrap(reloaded.recordings.first)
+        XCTAssertTrue(saved.needsLanguage)
+        XCTAssertEqual(saved.status, .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        let calls = await stub.transcribeCalls
+        XCTAssertTrue(calls.isEmpty)
+        let manual = try XCTUnwrap(store.prepareForRetranscription(id: saved.id, language: "he"))
+        service.enqueue(manual, isRetranscription: true)
+        await service.waitForIdle()
+        let retry = await stub.transcribeCalls
+        XCTAssertEqual(retry.last?.language, "he")
+    }
+
+    private actor LanguageRemote: RemoteTranscribing {
+        private(set) var routes: [String] = []
+        func shutdown() async {}
+        func transcribe(samples: [Float], language: String, config: RemoteTranscriptionConfig,
+                        progress: (@Sendable (Float) -> Void)?,
+                        isCancelled: (@Sendable () -> Bool)?) async throws -> [TranscriptSegment] {
+            routes.append(language + "/" + config.model)
+            return [TranscriptSegment(start: 0, end: 1, text: "fixture")]
+        }
+    }
+
+    func test_auto_resolves_before_remote_routing_and_stopped_detection_cannot_upload() async throws {
+        let remote = LanguageRemote()
+        let settings = TestSupport.isolatedRemoteSettings(label: "AutoRoute")
+        settings.endpoint = "https://example.invalid/v1"
+        settings.model = "hebrew"
+        settings.englishModel = "english"
+        settings.backend = .remote
+        let worker = TranscriptionService(store: store, modelManager: manager,
+            diarizationSettings: DiarizationSettings(defaults: languageDefaults),
+            remoteSettings: settings, engine: stub, remoteEngine: remote)
+        worker.loadRecordingAudio = { _, _ in (Array(repeating: 0.2, count: 32_000), 0.2) }
+        func enqueue(_ title: String) -> Recording {
+            let row = Recording(title: title, duration: 2, source: .microphone,
+                                audioFileName: title + ".wav", language: Recording.pendingLanguage)
+            store.add(row)
+            worker.enqueue(row)
+            return row
+        }
+        worker.detectLanguage = { _, _ in throw RecordingLanguageDetector.Failure.uncertain }
+        _ = enqueue("Uncertain")
+        await worker.waitForIdle()
+        let entered = expectation(description: "local pass started")
+        worker.detectLanguage = { _, cancelled in
+            entered.fulfill()
+            let end = ContinuousClock.now + .seconds(5)
+            while !cancelled(), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
+            return .hebrew
+        }
+        let stopped = enqueue("Stopped")
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertTrue(worker.deferTranscription(of: stopped.id))
+        await worker.waitForIdle()
+        XCTAssertTrue(store.recordings.first { $0.id == stopped.id }?.isTranscriptionDeferred == true)
+        let before = await remote.routes
+        XCTAssertTrue(before.isEmpty)
+        worker.detectLanguage = { _, _ in .english }
+        let resolved = enqueue("Resolved")
+        await worker.waitForIdle()
+        let after = await remote.routes
+        XCTAssertEqual(after, ["en/english"])
+        XCTAssertEqual(store.recordings.first { $0.id == resolved.id }?.language, "en")
+    }
+
     func test_deferred_language_applies_to_this_recording_only() async throws {
         try FileManager.default.createDirectory(at: store.recordingsDirectory, withIntermediateDirectories: true)
         try TestSupport.installFakeModel(into: manager, model: .openaiTurbo)
@@ -111,6 +213,8 @@ final class QuickActionsControllerTests: XCTestCase {
         settings.transcribeWhileRecording = false
         controller.liveAISettings = settings
         languageSettings.current = .hebrew
+        languageSettings.detectAfterStop = true
+        XCTAssertTrue(RecordingLanguageSettings(defaults: languageDefaults).detectAfterStop)
         await stub.setDefaultCanned([TranscriptSegment(start: 0, end: 1, text: "English fixture")])
         let url = store.freshAudioURL(suggestedName: "Language")
         try TestSupport.writeStereo48kSineWav(at: url, durationSeconds: 0.6)
@@ -120,7 +224,9 @@ final class QuickActionsControllerTests: XCTestCase {
         await controller.pauseRecording()
         XCTAssertTrue(controller.isPaused)
         settings.transcribeWhileRecording = true // applies only to the next start
+        XCTAssertTrue(controller.detectAfterStop)
         controller.selectDeferredLanguage(.english, for: epoch)
+        XCTAssertFalse(controller.detectAfterStop)
         controller.resumeRecording()
         XCTAssertEqual(controller.deferredLanguage, .english)
         XCTAssertEqual(languageSettings.current, .hebrew)
@@ -163,6 +269,8 @@ final class QuickActionsControllerTests: XCTestCase {
         settings.transcribeWhileRecording = false
         locked.liveAISettings = settings
         await locked.startFakeRecordingForTesting(outputURL: store.freshAudioURL(suggestedName: "Managed"))
+        locked.selectDeferredLanguage(nil, for: session.captureEpoch)
+        XCTAssertFalse(locked.detectAfterStop)
         locked.selectDeferredLanguage(.hebrew, for: session.captureEpoch)
         XCTAssertEqual(locked.deferredLanguage, .english)
         await locked.discardFakeRecordingForTesting()

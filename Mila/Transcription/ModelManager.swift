@@ -29,6 +29,16 @@ struct WhisperModel: Identifiable, Hashable, Codable {
     var coreMLSizeBytes: Int64
     var coreMLSHA256: String?
 
+    /// Detection only. Keep this out of the transcription catalog and startup downloads.
+    static let languageDetector = WhisperModel(
+        name: "whisper-base-language",
+        displayName: "Auto language detection · Whisper Base",
+        url: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin")!,
+        sizeBytes: 147_951_465,
+        sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+        languageHint: "", coreMLURL: nil, coreMLSizeBytes: 0, coreMLSHA256: nil
+    )
+
     /// Hebrew default. The full ivrit.ai `large-v3` finetune (~3 GB, ~2x
     /// slower than the turbo variant). Empirically noticeably more accurate
     /// than the turbo finetune on Hebrew speech, which is why we ship it as
@@ -191,7 +201,7 @@ final class ModelManager: NSObject, ObservableObject {
     private var testModelOverride: URL?
 
     func url(for model: WhisperModel) -> URL {
-        if let override = testModelOverride { return override }
+        if model != .languageDetector, let override = testModelOverride { return override }
         return modelsDirectory.appendingPathComponent("\(model.name).bin")
     }
 
@@ -212,7 +222,7 @@ final class ModelManager: NSObject, ObservableObject {
     }
 
     func isInstalled(_ model: WhisperModel) -> Bool {
-        if testModelOverride != nil { return true }
+        if model != .languageDetector, testModelOverride != nil { return true }
         return installed.contains(model.name)
     }
 
@@ -223,7 +233,7 @@ final class ModelManager: NSObject, ObservableObject {
     func refreshInstalled() {
         let fm = FileManager.default
         var found: Set<String> = []
-        for model in WhisperModel.all where fm.fileExists(atPath: url(for: model).path) {
+        for model in WhisperModel.all + [.languageDetector] where fm.fileExists(atPath: url(for: model).path) {
             found.insert(model.name)
         }
         installed = found
@@ -293,6 +303,16 @@ final class ModelManager: NSObject, ObservableObject {
         !isDeclined(model) && isInstalled(model)
     }
 
+    private var detectorTask: URLSessionDownloadTask?
+
+    func cancelDetectorDownload() {
+        guard let task = detectorTask else { return }
+        detectorTask = nil
+        observers[task.taskIdentifier] = nil
+        downloads[WhisperModel.languageDetector.name] = nil
+        task.cancel()
+    }
+
     func download(_ model: WhisperModel) {
         guard downloads[model.name] == nil else { return }
         guard !didShutDownSession else { return }
@@ -303,6 +323,7 @@ final class ModelManager: NSObject, ObservableObject {
         downloads[model.name] = 0
         let task = session.downloadTask(with: model.url)
         observers[task.taskIdentifier] = model
+        if model == .languageDetector { detectorTask = task }
         task.resume()
     }
 
@@ -434,7 +455,10 @@ extension ModelManager: URLSessionDownloadDelegate {
                 await self.finishCoreMLDownload(model: model, tempCopy: tempCopy, moveErr: moveErr)
                 return
             }
-            guard let model = self.observers.removeValue(forKey: id) else { return }
+            guard let model = self.observers.removeValue(forKey: id) else {
+                try? FileManager.default.removeItem(at: tempCopy)
+                return
+            }
             // Keep `downloads[model.name]` set until we're truly done (verified
             // AND installed, or failed) — otherwise during the multi-second
             // off-main hash the duplicate-download guard in `download(_:)` and
@@ -442,7 +466,14 @@ extension ModelManager: URLSessionDownloadDelegate {
             // see no in-flight download and can kick off a redundant fetch of
             // the same 3 GB file.
             defer {
-                self.downloads.removeValue(forKey: model.name)
+                if model == .languageDetector {
+                    if self.detectorTask === downloadTask {
+                        self.detectorTask = nil
+                        self.downloads[model.name] = nil
+                    }
+                } else {
+                    self.downloads.removeValue(forKey: model.name)
+                }
                 // Now that the .bin is on disk, auto-fetch the sibling
                 // CoreML encoder (no-op if absent or already installed).
                 self.downloadCoreML(model)
@@ -477,6 +508,10 @@ extension ModelManager: URLSessionDownloadDelegate {
                 self.lastDownloadErrors[model.name] = "\(model.displayName): downloaded file failed its integrity check — try again"
                 return
             }
+            if model == .languageDetector, self.detectorTask !== downloadTask {
+                try? FileManager.default.removeItem(at: tempCopy)
+                return
+            }
             let dest = self.url(for: model)
             try? FileManager.default.removeItem(at: dest)
             do {
@@ -497,6 +532,7 @@ extension ModelManager: URLSessionDownloadDelegate {
         let id = task.taskIdentifier
         Task { @MainActor in
             if let model = self.observers.removeValue(forKey: id) {
+                if model == .languageDetector { self.detectorTask = nil }
                 self.downloads.removeValue(forKey: model.name)
                 modelLogger.error("Download \(model.name, privacy: .public): network/task failure: \(error.localizedDescription, privacy: .public)")
                 self.lastDownloadErrors[model.name] = "\(model.displayName): download failed (\(error.localizedDescription))"

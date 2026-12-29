@@ -38,6 +38,11 @@ struct HomeView: View {
     /// At least one source must be on to record.
     private var canRecord: Bool { recordMicrophone || withSystemAudio }
 
+    private var showsAutoLanguage: Bool {
+        actions.isRecording ? actions.detectAfterStop
+            : !liveAISettings.runsLivePipeline && languageSettings.detectAfterStop
+    }
+
     var body: some View {
         VStack {
             Spacer(minLength: 0)
@@ -117,8 +122,8 @@ struct HomeView: View {
             // after every Stop, and recording is allowed meanwhile.
             isPreparingModel: actions.modelPreparationBlocksRecordStart,
             preparationStatus: transcription.preparationStatus,
-            languageFlag: languageSettings.current.flagEmoji,
-            languageName: languageSettings.current.displayName,
+            languageFlag: showsAutoLanguage ? "🌐" : languageSettings.current.flagEmoji,
+            languageName: showsAutoLanguage ? "Auto" : languageSettings.current.displayName,
             microphoneEnabled: recordMicrophone,
             withSystemAudio: withSystemAudio,
             // "Pressing Record will also run the LLM loop" — which it won't

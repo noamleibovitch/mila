@@ -88,6 +88,9 @@ struct Recording: Identifiable, Codable, Hashable {
     /// File name (relative to recordings directory) of the .wav file.
     var audioFileName: String
     var status: TranscriptionStatus
+    // Private-use tag for a saved Auto request. Never pass it to a backend.
+    static let pendingLanguage = "x-mila-auto"
+    var needsLanguage: Bool { language == Self.pendingLanguage }
     var language: String
     var modelName: String?
     var segments: [TranscriptSegment]

@@ -564,7 +564,7 @@ struct MilaApp: App {
         if let custom = storage.customDirectory {
             store.relocateRecordings(to: custom)
         }
-        let mgr = ModelManager(modelsDirectory: store.modelsDirectory)
+        let mgr = ModelManager(modelsDirectory: store.modelsDirectory, defaults: fixtureDefaults ?? .standard)
         // Diarization is OFF by default. The live diarizer runs a
         // continuous pyannote (torch) subprocess that embeds every
         // utterance during recording — a heavy, separate-process CPU draw
@@ -603,7 +603,7 @@ struct MilaApp: App {
         // Remote transcription backend (opt-in, off by default). Constructed
         // here so the same instance backs both the Settings UI and the
         // transcription router.
-        let remoteSettings = RemoteTranscriptionSettings(defaults: recordingInputsDefaults ?? .standard,
+        let remoteSettings = RemoteTranscriptionSettings(defaults: recordingInputsDefaults ?? fixtureDefaults ?? .standard,
                                                          managed: managedSettings)
         // Cutting batch transcription at its silences (#465). Off until the
         // user turns it on; the batch pass gets its own detector instance.
@@ -612,6 +612,7 @@ struct MilaApp: App {
                                        modelManager: mgr,
                                        diarizationSettings: diarSettings,
                                        remoteSettings: remoteSettings,
+                                       managedLanguage: managedSettings.recordingLanguage,
                                        speechChunking: speechChunking,
                                        speechDetector: { () -> (any SpeechDetecting)? in
                                            Bundle.main.path(forResource: "ggml-silero-v5.1.2", ofType: "bin")

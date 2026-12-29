@@ -293,7 +293,10 @@ private struct HistoryRow: View {
                     }
                     // A stopped transcription leaves no preview text, so say
                     // why the row is bare.
-                    if recording.isTranscriptionDeferred {
+                    if recording.needsLanguage && recording.status == .failed {
+                        Text("·")
+                        Text("Choose language")
+                    } else if recording.isTranscriptionDeferred {
                         Text("·")
                         Text("Not transcribed")
                     } else if let reason = recording.visibleTranscriptionFailureReason {

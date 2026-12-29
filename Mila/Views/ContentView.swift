@@ -108,6 +108,7 @@ struct ContentView: View {
                 if !actions.isRecording || actions.deferredLanguage != nil {
                     ToolbarItem(placement: .primaryAction) {
                         LanguagePickerToolbarItem(captureEpoch: actions.isRecording ? session.captureEpoch : nil)
+                            .id(actions.isRecording ? session.captureEpoch : nil)
                     }
                 }
             }
@@ -781,39 +782,73 @@ private struct InputDevicePickerToolbarItem: View {
 private struct LanguagePickerToolbarItem: View {
     @EnvironmentObject private var languageSettings: RecordingLanguageSettings
     @EnvironmentObject private var actions: QuickActionsController
+    @EnvironmentObject private var manager: ModelManager
+    @EnvironmentObject private var live: LiveAISettings
+    @State private var confirmDownload = false
     let captureEpoch: Int?
 
+    private var offersAuto: Bool {
+        !languageSettings.isManaged(.recordingLanguage) && (captureEpoch != nil || !live.runsLivePipeline)
+    }
+
+    private var automatic: Bool {
+        offersAuto && (captureEpoch != nil ? actions.detectAfterStop : languageSettings.detectAfterStop)
+    }
+
+    private func choose(_ language: RecordingLanguage?) {
+        guard language != nil || offersAuto else { return }
+        if let captureEpoch {
+            actions.selectDeferredLanguage(language, for: captureEpoch)
+        } else if !actions.isRecording, !actions.isStartingRecording, !actions.isStoppingRecording {
+            if offersAuto { languageSettings.detectAfterStop = language == nil }
+            if let language { languageSettings.current = language }
+        }
+    }
+
     var body: some View {
-        let selection = Binding<RecordingLanguage>(
-            get: { actions.deferredLanguage ?? languageSettings.current },
-            set: { language in
-                if let captureEpoch {
-                    actions.selectDeferredLanguage(language, for: captureEpoch)
-                } else if !actions.isRecording, !actions.isStartingRecording, !actions.isStoppingRecording {
-                    languageSettings.current = language
-                }
-            }
+        let model = WhisperModel.languageDetector
+        let downloading = manager.downloads[model.name] != nil
+        let ready = manager.isInstalled(model)
+        let language = actions.deferredLanguage ?? languageSettings.current
+        let name = automatic ? "Auto" : language.displayName
+        let selection = Binding<RecordingLanguage?>(
+            get: { automatic ? nil : language },
+            set: { choose($0) }
         )
-        let language = selection.wrappedValue
         return Menu {
             if captureEpoch != nil {
-                Text("This recording only • Default: \(languageSettings.current.displayName)")
-                Divider()
+                let next = languageSettings.detectAfterStop ? "Auto" : languageSettings.current.displayName
+                Text("This recording only • Default: \(next)")
+            } else {
+                Text("Default for new recordings")
             }
+            Divider()
             Picker("Recording language", selection: selection) {
+                if offersAuto && (ready || downloading) {
+                    Text("🌐  Auto (Hebrew/English)").tag(RecordingLanguage?.none)
+                }
                 ForEach(RecordingLanguage.allCases) { lang in
-                    Text("\(lang.flagEmoji)  \(lang.displayName)")
-                        .tag(lang)
+                    Text("\(lang.flagEmoji)  \(lang.displayName)").tag(Optional(lang))
                 }
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            if offersAuto {
+                if downloading {
+                    Text("Downloading detector… See Settings → Models")
+                } else if !ready {
+                    Button("🌐  Auto (Hebrew/English)…") { confirmDownload = true }
+                }
+            }
         } label: {
             HStack(spacing: 6) {
-                Text(language.flagEmoji)
+                Text(automatic ? "🌐" : language.flagEmoji)
                     .font(.system(size: 16))
-                Text(language.displayName)
+                Text(name)
                     .font(.callout.weight(.medium))
+                if automatic && !ready {
+                    Image(systemName: downloading ? "arrow.down.circle" : "exclamationmark.triangle")
+                }
             }
             // Breathing room so the flag/label aren't flush against the
             // borderless menu's rounded capsule edges (matches the input
@@ -827,12 +862,25 @@ private struct LanguagePickerToolbarItem: View {
                   || languageSettings.isManaged(.recordingLanguage))
         .accessibilityIdentifier("recording.language")
         .accessibilityLabel(captureEpoch != nil
-                             ? "Transcription language for this recording, \(language.displayName)"
-                             : "Default recording language, \(language.displayName)")
+                             ? "Transcription language for this recording, \(name)"
+                             : "Default recording language, \(name)")
         .help(helpText)
+        .alert("Download the language detector?", isPresented: $confirmDownload) {
+            Button("Download and Use Auto") {
+                guard offersAuto else { return }
+                choose(nil)
+                manager.download(.languageDetector)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("After Stop, Mila checks for Hebrew or English on your Mac. Download Whisper Base (148 MB) once. Only transcription uses your selected backend, after a language is known. Manage the download in Settings → Models.")
+        }
     }
 
     private var helpText: String {
+        if automatic {
+            return "Auto checks for Hebrew or English on this Mac after Stop. Manage the 148 MB detector in Settings → Models."
+        }
         let description = captureEpoch != nil
             ? "Transcription language for this recording only"
             : "Language used for new voice memos and app-audio recordings"

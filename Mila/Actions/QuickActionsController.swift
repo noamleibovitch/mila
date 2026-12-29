@@ -83,7 +83,10 @@ final class QuickActionsController: ObservableObject {
     @Published private(set) var activeJob: ActiveJob = .none {
         didSet {
             // Includes abandoned starts, failed stops and discarded recordings.
-            if activeJob == .none, batchLanguage != nil { batchLanguage = nil }
+            if activeJob == .none, batchLanguage != nil {
+                batchLanguage = nil
+                detectAfterStop = false
+            }
         }
     }
     private(set) var captureStartInFlight = false
@@ -296,17 +299,19 @@ final class QuickActionsController: ObservableObject {
     /// Batch recordings pick their model after Stop. Keep this choice local
     /// to the capture so it cannot change an import or the next recording.
     @Published private var batchLanguage: RecordingLanguage?
+    @Published private(set) var detectAfterStop = false
 
     var deferredLanguage: RecordingLanguage? {
         guard isRecording, !recordingRunsLivePipeline, !isStoppingRecording else { return nil }
         return batchLanguage
     }
 
-    func selectDeferredLanguage(_ language: RecordingLanguage, for captureEpoch: Int) {
+    func selectDeferredLanguage(_ language: RecordingLanguage?, for captureEpoch: Int) {
         // A menu can outlive its recording (e.g. a meeting ends automatically).
         guard deferredLanguage != nil, session.captureEpoch == captureEpoch,
               !languageSettings.isManaged(.recordingLanguage) else { return }
-        batchLanguage = language
+        detectAfterStop = language == nil
+        if let language { batchLanguage = language }
     }
 
     /// True while `stopRecording` OWNS THE LIVE SINGLETONS
@@ -852,6 +857,7 @@ final class QuickActionsController: ObservableObject {
         let runsLivePipeline = liveAISettings?.runsLivePipeline ?? true
         if !runsLivePipeline {
             batchLanguage = languageSettings.current
+            detectAfterStop = languageSettings.detectAfterStop
         }
         if recordingRunsLivePipeline != runsLivePipeline {
             recordingRunsLivePipeline = runsLivePipeline
@@ -1508,7 +1514,8 @@ final class QuickActionsController: ObservableObject {
         }
         // Freeze the choice before closing the WAV suspends and the
         // toolbar reverts to editing the default for future recordings.
-        let recordingLanguage = deferredLanguage ?? languageSettings.current
+        let recordingLanguage = deferredLanguage != nil && detectAfterStop
+            ? Recording.pendingLanguage : (deferredLanguage ?? languageSettings.current).rawValue
         // Cleared where `activeJob` is released below — the point a new
         // recording may start — not by a `defer`: the live-pipeline drain
         // after that must not hold record starts off (issue #356).
@@ -1778,7 +1785,7 @@ final class QuickActionsController: ObservableObject {
             source: source,
             audioFileName: outputURL.lastPathComponent,
             status: initialStatus,
-            language: recordingLanguage.rawValue,
+            language: recordingLanguage,
             segments: initialTranscriptSegments,
             fullText: initialTranscriptSegments.map(\.text).joined(separator: " "),
             folder: chosenFolder,

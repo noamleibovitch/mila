@@ -280,24 +280,30 @@ struct RecordingDetailView: View {
         // The Re-transcribe MENU keeps its full text labels in the dropdown.
         return HStack(spacing: 10) {
             Menu {
-                Button {
-                    // Route through the live-store chokepoint (same as the
-                    // language-switch action) so status + audioFileName handling
-                    // stays consistent and we never enqueue a stale snapshot
-                    // whose `.wav` a since-run compression already deleted.
-                    guard belongsToCurrentLibrary,
-                          let prepared = store.prepareForRetranscription(id: recording.id)
-                    else { return }
-                    transcription.enqueue(prepared, isRetranscription: true)
-                } label: {
-                    Label("\(currentLang.flagEmoji) \(currentLang.displayName) (current)",
-                          systemImage: "arrow.clockwise")
-                }
-                Button {
-                    retranscribe(in: currentLang.other)
-                } label: {
-                    Label("\(currentLang.other.flagEmoji) \(currentLang.other.displayName)",
-                          systemImage: "arrow.triangle.2.circlepath")
+                if recording.needsLanguage {
+                    ForEach(RecordingLanguage.allCases) { language in
+                        Button("Transcribe in \(language.displayName)") { retranscribe(in: language) }
+                    }
+                } else {
+                    Button {
+                        // Route through the live-store chokepoint (same as the
+                        // language-switch action) so status + audioFileName handling
+                        // stays consistent and we never enqueue a stale snapshot
+                        // whose `.wav` a since-run compression already deleted.
+                        guard belongsToCurrentLibrary,
+                              let prepared = store.prepareForRetranscription(id: recording.id)
+                        else { return }
+                        transcription.enqueue(prepared, isRetranscription: true)
+                    } label: {
+                        Label("\(currentLang.flagEmoji) \(currentLang.displayName) (current)",
+                              systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        retranscribe(in: currentLang.other)
+                    } label: {
+                        Label("\(currentLang.other.flagEmoji) \(currentLang.other.displayName)",
+                              systemImage: "arrow.triangle.2.circlepath")
+                    }
                 }
             } label: {
                 Image(systemName: "text.badge.checkmark")
@@ -549,6 +555,16 @@ struct RecordingDetailView: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if transcription.detectingLanguageID == recording.id, !queuedAgain {
+            VStack(spacing: 12) {
+                if modelManager.downloads[WhisperModel.languageDetector.name] != nil {
+                    ProgressView("Downloading language detector…")
+                } else {
+                    ProgressView("Detecting language on this Mac…")
+                }
+                stopTranscribingButton
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if transcription.activeRecordingID == recording.id, !queuedAgain {
             VStack(spacing: 12) {
                 Spacer()
@@ -574,6 +590,21 @@ struct RecordingDetailView: View {
                     .padding(.top, 4)
                 Spacer()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if recording.needsLanguage, !queuedAgain, recording.status == .failed {
+            VStack(spacing: 12) {
+                Text("Choose a transcription language").font(.headline)
+                Text(recording.visibleTranscriptionFailureReason ?? "Your audio is saved. Choose a language for this recording.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                HStack {
+                    ForEach(RecordingLanguage.allCases) { language in
+                        Button("Transcribe in \(language.displayName)") { retranscribe(in: language) }
+                            .disabled(isTranscriptionBusy)
+                    }
+                }
+            }
+            .padding()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if recording.segments.isEmpty {
             let placeholder = Self.emptyTranscriptPlaceholder(
