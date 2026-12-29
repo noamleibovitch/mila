@@ -61,7 +61,7 @@ final class BatchOnlyRecordingUITests: XCTestCase {
         XCTAssertTrue(english.waitForExistence(timeout: 5))
         english.click()
         assertLanguage("Transcription language for this recording, English", in: language)
-        let selection = XCTAttachment(screenshot: application.screenshot())
+        let selection = XCTAttachment(screenshot: application.windows.firstMatch.screenshot())
         selection.name = "English selected for this recording"
         selection.lifetime = .keepAlways
         add(selection)
@@ -77,7 +77,7 @@ final class BatchOnlyRecordingUITests: XCTestCase {
                       "Stop must run real local batch transcription of en_meeting_notes.wav")
         let savedTitle = title.label.isEmpty ? (title.value as? String ?? "") : title.label
         XCTAssertFalse(savedTitle.isEmpty)
-        let attachment = XCTAttachment(screenshot: application.screenshot())
+        let attachment = XCTAttachment(screenshot: application.windows.firstMatch.screenshot())
         attachment.name = "Synthetic batch transcript after Stop"
         attachment.lifetime = .keepAlways
         add(attachment)
