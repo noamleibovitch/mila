@@ -57,6 +57,19 @@ final class TranscriptionBackgroundLoadTests: XCTestCase {
     /// anywhere would turn that write into a copy of the whole recording (#403).
     func test_samples_reach_the_engine_without_a_copy() async throws {
         let recording = try makeRecording()
+        try await assertSingleAudioBuffer(recording)
+    }
+
+    func test_auto_detection_reuses_the_decoded_buffer_without_a_copy() async throws {
+        var recording = try makeRecording()
+        recording.language = Recording.pendingLanguage
+        XCTAssertTrue(store.update(recording))
+        service.detectLanguage = { _, _ in .hebrew }
+        try await assertSingleAudioBuffer(recording)
+        XCTAssertEqual(store.recordings.first { $0.id == recording.id }?.language, "he")
+    }
+
+    private func assertSingleAudioBuffer(_ recording: Recording) async throws {
         let loaded = AddressLog()
         let load = service.loadRecordingAudio
         service.loadRecordingAudio = { url, isCancelled in

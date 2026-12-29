@@ -2024,13 +2024,15 @@ final class TranscriptionService: ObservableObject {
             // the old transcript in place. `working` always reflects the current
             // on-disk name. (Paired with the compress/re-transcribe guard in
             // `RecordingStore.compressRecordingAudio`.)
-            let audio: LoadedAudio
-            if let detectedAudio {
-                audio = detectedAudio
+            // Keep only one owner when the engine normalizes in place (#403).
+            // A named tuple lingering in this scope would retain the full PCM.
+            let samples: [Float], peak: Float, loadedURL: URL
+            if let cached = detectedAudio {
+                (samples, peak, loadedURL) = cached
+                detectedAudio = nil
             } else {
-                audio = try await loadAudio(of: working, isCancelled: isCancelled)
+                (samples, peak, loadedURL) = try await loadAudio(of: working, isCancelled: isCancelled)
             }
-            let (samples, peak, loadedURL) = audio
             // The load suspends, so the user has had time to act. A stop must
             // not go on to load the model, nor reach the too-short branch
             // below, which writes `.failed` and can auto-drop the recording
